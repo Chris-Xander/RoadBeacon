@@ -1,0 +1,125 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function signedIn() {
+      return request.auth != null;
+    }
+
+    function isSelf(uid) {
+      return signedIn() && request.auth.uid == uid;
+    }
+
+    function isPlatformAdmin() {
+      return signedIn() && request.auth.token.platformAdmin == true;
+    }
+
+    function hasRole(role) {
+      return signedIn() && request.auth.token.role == role;
+    }
+
+    match /users/{uid} {
+      allow read: if isSelf(uid) || isPlatformAdmin();
+      allow write: if false;
+    }
+
+    match /operators/{operatorId} {
+      allow read: if signedIn() && (
+        isPlatformAdmin() ||
+        resource.data.ownerUid == request.auth.uid ||
+        resource.data.memberUids.hasAny([request.auth.uid])
+      );
+      allow write: if false;
+    }
+
+    match /driverProfiles/{uid} {
+      allow read: if isSelf(uid) || isPlatformAdmin();
+      allow write: if false;
+    }
+
+    match /vehicles/{vehicleId} {
+      allow read: if signedIn();
+      allow write: if false;
+    }
+
+    match /places/{placeId} {
+      allow read: if true;
+      allow write: if false;
+    }
+
+    match /placeSuggestions/{suggestionId} {
+      allow read: if isSelf(resource.data.submittedBy) || isPlatformAdmin();
+      allow create: if signedIn() && request.resource.data.submittedBy == request.auth.uid;
+      allow update, delete: if false;
+    }
+
+    match /fareRules/{ruleId} {
+      allow read: if signedIn();
+      allow write: if false;
+    }
+
+    match /routes/{routeId} {
+      allow read: if signedIn();
+      allow write: if false;
+    }
+
+    match /shuttleRuns/{runId} {
+      allow read: if signedIn();
+      allow write: if false;
+    }
+
+    match /rides/{rideId} {
+      allow read: if isPlatformAdmin();
+      allow write: if false;
+    }
+
+    match /driver_ride_requests/{rideId} {
+      allow read: if signedIn() && resource.data.driverId == request.auth.uid;
+      allow write: if false;
+    }
+
+    match /rideQuotes/{quoteId} {
+      allow read: if signedIn() && resource.data.passengerId == request.auth.uid;
+      allow write: if false;
+    }
+
+    match /ridePayments/{paymentId} {
+      allow read: if isPlatformAdmin();
+      allow write: if false;
+    }
+
+    match /public_ride_tracking/{trackingId} {
+      allow read: if true;
+      allow write: if false;
+    }
+
+    match /audit_logs/{logId} {
+      allow read: if isPlatformAdmin();
+      allow write: if false;
+    }
+
+    match /payment_logs/{logId} {
+      allow read: if isPlatformAdmin();
+      allow write: if false;
+    }
+
+    match /boardingTokens/{tokenId} {
+      allow read: if signedIn() && (
+        resource.data.passengerId == request.auth.uid ||
+        resource.data.driverId == request.auth.uid
+      );
+      allow write: if false;
+    }
+
+    match /refunds/{refundId} {
+      allow read: if signedIn() && (
+        isPlatformAdmin() || resource.data.passengerId == request.auth.uid
+      );
+      allow write: if false;
+    }
+
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}

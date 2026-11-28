@@ -1,0 +1,28 @@
+{
+  "rules": {
+    "liveLocations": {
+      "$vehicleId": {
+        ".read": "auth != null",
+        ".write": "auth != null && root.child('vehicleDrivers/' + $vehicleId).val() === auth.uid"
+      }
+    },
+    "vehicleDrivers": {
+      "$vehicleId": {
+        ".read": "auth != null",
+        ".write": false
+      }
+    },
+    "riderPings": {
+      "$rideId": {
+        ".read": "auth != null",
+        ".write": "auth != null && root.child('ridesMeta/' + $rideId + '/passengerId').val() === auth.uid"
+      }
+    },
+    "ridesMeta": {
+      "$rideId": {
+        ".read": "auth != null",
+        ".write": false
+      }
+    }
+  }
+}
