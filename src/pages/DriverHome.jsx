@@ -1,19 +1,30 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
+import { Link } from 'react-router-dom'
 import { doc, onSnapshot } from 'firebase/firestore'
+import {
+  Banknote,
+  Car,
+  CheckCircle2,
+  Clock,
+  Crosshair,
+  Navigation,
+  Play,
+  QrCode,
+  Radio,
+  Route,
+} from 'lucide-react'
 import { db } from '../firebase/config'
 import { useAuth } from '../context/AppContext'
 import { setDriverOnline } from '../services/vehicleService'
+import * as rideApi from '../services/rideService'
+import { subscribeOnlineVehicles } from '../services/rideService'
+import { markCashBoarding, recordScan } from '../services/paymentService'
 import {
-  acceptRide,
-  boardRider,
-  cancelRide,
-  completeRide,
-  setOnboardCount,
-  setSeatsFull,
-  subscribeToDriverRides,
-} from '../services/rideService'
-import { createDriverSubaccount, markCashBoarding, recordScan } from '../services/paymentService'
-import { updateDriverLocation, watchDeviceLocation } from '../services/locationService'
+  subscribeLiveLocations,
+  subscribeRiderPings,
+  updateDriverLocation,
+  watchDeviceLocation,
+} from '../services/locationService'
 import { subscribePlaces } from '../services/placeService'
 import {
   endShuttleRun,
@@ -22,25 +33,67 @@ import {
   subscribeRoutes,
   upsertShuttleRoute,
 } from '../services/routeService'
+import MapCanvas from '../components/ui/MapCanvas'
+import PlacePicker from '../components/ui/PlacePicker'
+import RequestPopup from '../components/ui/RequestPopup'
+import {
+  AdminLink,
+  ChoiceTile,
+  CountStepper,
+  Field,
+  Notice,
+  RideEndedAlert,
+  Pill,
+  ProfileLink,
+  SectionTitle,
+  SettingsLink,
+  Sheet,
+  ToggleTile,
+  Toast,
+  TripStartedAlert,
+  friendlyMessage,
+} from '../components/ui/primitives'
 
 const ACTIVE_STATUSES = ['requested', 'accepted', 'onboard']
+const TABS = [
+  { id: 'work', label: 'Work', icon: Radio },
+  { id: 'routes', label: 'Routes', icon: Route },
+  { id: 'tools', label: 'Tools', icon: QrCode },
+]
+
+function rideTime(value) {
+  if (!value) return 0
+  if (typeof value.toMillis === 'function') return value.toMillis()
+  const parsed = Date.parse(value)
+  return Number.isFinite(parsed) ? parsed : 0
+}
 
 export default function DriverHome() {
   const { user, logout } = useAuth()
   const [vehicle, setVehicle] = useState(null)
   const [rides, setRides] = useState([])
+  const [offers, setOffers] = useState([])
+  const [liveVehicles, setLiveVehicles] = useState([])
+  const [pings, setPings] = useState([])
+  const [onlineVehicles, setOnlineVehicles] = useState([])
+  const [focusToken, setFocusToken] = useState(0)
   const [onboardInput, setOnboardInput] = useState(0)
   const [scanToken, setScanToken] = useState('')
-  const [payout, setPayout] = useState({ businessName: '', bankCode: '', accountNumber: '', accountName: '' })
   const [places, setPlaces] = useState([])
   const [routes, setRoutes] = useState([])
   const [activeRuns, setActiveRuns] = useState([])
-  const [routeForm, setRouteForm] = useState({ name: '', originPlaceId: '', destinationPlaceId: '' })
+  const [routeForm, setRouteForm] = useState({ name: '', origin: null, destination: null })
+  const [tab, setTab] = useState('work')
+  const [dismissedRideIds, setDismissedRideIds] = useState(() => new Set())
+  const [endedFeedback, setEndedFeedback] = useState(null)
   const [gpsError, setGpsError] = useState('')
   const [busy, setBusy] = useState('')
   const [error, setError] = useState('')
+  const [notice, setNotice] = useState('')
+  const offerStatusRef = useRef(new Map())
+  const driverStatusRef = useRef(new Map())
 
-  const vehicleId = user?.profile?.vehicleId
+  const vehicleId = user?.profile?.vehicleId || ''
 
   useEffect(() => {
     if (!vehicleId) return undefined
@@ -51,8 +104,49 @@ export default function DriverHome() {
 
   useEffect(() => {
     if (!user?.uid) return undefined
-    return subscribeToDriverRides(user.uid, (list) => {
-      setRides(list.filter((ride) => ACTIVE_STATUSES.includes(ride.status)))
+    driverStatusRef.current = new Map()
+    return rideApi.subscribeToDriverRides(user.uid, (list) => {
+      setRides(list
+        .filter((ride) => ACTIVE_STATUSES.includes(ride.status))
+        .sort((a, b) => rideTime(b.createdAt) - rideTime(a.createdAt)))
+
+      // Only announce a real active → terminal transition. The first snapshot
+      // is history and must never replay old jobs as fresh popups.
+      if (driverStatusRef.current.size) {
+        list.forEach((ride) => {
+          const previous = driverStatusRef.current.get(ride.id)
+          if (!ACTIVE_STATUSES.includes(previous)) return
+          if (!['completed', 'cancelled', 'rejected'].includes(ride.status)) return
+          setEndedFeedback({
+            rideId: ride.id,
+            status: ride.status,
+            reason: ride.cancelReason || '',
+          })
+        })
+      }
+      driverStatusRef.current = new Map(list.map((ride) => [ride.id, ride.status]))
+    })
+  }, [user?.uid])
+
+  // Every eligible driver receives an offer. Winners get the ride; everyone
+  // else sees a short "Ride taken" state instead of silent disappearance.
+  useEffect(() => {
+    if (!user?.uid) return undefined
+    return rideApi.subscribeToDriverOffers(user.uid, (list) => {
+      const recent = list
+        .filter((offer) => ['offered', 'taken', 'accepted', 'declined'].includes(offer.status))
+        .filter((offer) => Date.now() - rideTime(offer.createdAt) < 30 * 60 * 1000)
+        .sort((a, b) => rideTime(b.createdAt) - rideTime(a.createdAt))
+
+      recent.forEach((offer) => {
+        const key = offer.offerId || offer.id
+        const previous = offerStatusRef.current.get(key)
+        if (previous === 'offered' && offer.status === 'taken') {
+          setNotice('Ride taken by another driver.')
+        }
+        offerStatusRef.current.set(key, offer.status)
+      })
+      setOffers(recent)
     })
   }, [user?.uid])
 
@@ -62,6 +156,9 @@ export default function DriverHome() {
 
   useEffect(() => {
     const unsubscribers = [
+      subscribeLiveLocations(setLiveVehicles),
+      subscribeOnlineVehicles(setOnlineVehicles),
+      subscribeRiderPings(setPings),
       subscribePlaces(setPlaces),
       subscribeRoutes(setRoutes),
       subscribeActiveShuttleRuns(setActiveRuns),
@@ -80,282 +177,530 @@ export default function DriverHome() {
         try {
           await updateDriverLocation({ vehicleId, ...position })
         } catch (err) {
-          setGpsError(err.message || 'Could not broadcast location.')
+          setGpsError(friendlyMessage(err, 'Could not broadcast location.'))
         }
       },
-      (err) => setGpsError(err.message || 'Location unavailable.'),
+      (err) => setGpsError(friendlyMessage(err, 'Location unavailable.')),
     )
   }, [vehicle?.status, vehicleId])
 
-  async function run(action, key, payload) {
-    setBusy(key)
-    setError('')
-    try {
-      await action(payload)
-    } catch (err) {
-      setError(err.message || 'Action failed.')
-    } finally {
-      setBusy('')
-    }
-  }
-
   const online = vehicle?.status === 'online'
-  const myRoutes = routes.filter((route) => route.driverId === user?.uid)
-  const myActiveRun = activeRuns.find((run) => run.vehicleId === vehicleId)
+  const ownLiveLocation = useMemo(
+    () => liveVehicles.find((item) => String(item.vehicleId || item.id) === vehicleId),
+    [liveVehicles, vehicleId],
+  )
+  const myRoutes = useMemo(() => routes.filter((route) => route.driverId === user?.uid), [routes, user?.uid])
+  const myActiveRun = useMemo(
+    () => activeRuns.find((run) => run.vehicleId === vehicleId),
+    [activeRuns, vehicleId],
+  )
   const capacity = Number(vehicle?.capacity || 0)
   const effectiveOnboard = Math.max(
     Number(vehicle?.occupiedSeats || 0),
     Number(vehicle?.reservedSeats || 0),
   )
-  const seatLabel = vehicle?.seatsFull
-    ? `${capacity}/${capacity} onboard`
-    : `${effectiveOnboard}/${capacity} onboard`
+  const seatLabel = vehicle?.seatsFull ? `${capacity}/${capacity} onboard` : `${effectiveOnboard}/${capacity} onboard`
+  const primaryRide = rides[0] || null
+  const pendingOffer = offers.find((offer) => (
+    offer.status === 'offered' && !dismissedRideIds.has(offer.rideId)
+  )) || null
+  const recentTakenOffer = offers.find((offer) => (
+    offer.status === 'taken'
+    && !dismissedRideIds.has(offer.rideId)
+    && Date.now() - rideTime(offer.updatedAt || offer.createdAt) < 12 * 1000
+  )) || null
+  const popupRide = rides.find((ride) => !dismissedRideIds.has(ride.id))
+    || pendingOffer
+    || recentTakenOffer
+  const mapVehicles = useMemo(() => {
+    const byId = new Map(onlineVehicles.map((item) => [item.id, item]))
+    if (vehicle && vehicleId) byId.set(vehicleId, { ...byId.get(vehicleId), ...vehicle, id: vehicleId })
+    return [...byId.values()]
+  }, [onlineVehicles, vehicle, vehicleId])
+  const relevantPings = useMemo(() => {
+    const byRide = new Map()
+    pings
+      .filter((ping) => ping.vehicleId === vehicleId
+        || (Array.isArray(ping.vehicleIds) && ping.vehicleIds.includes(vehicleId))
+        || rides.some((ride) => ride.id === ping.rideId))
+      .forEach((ping) => byRide.set(ping.rideId || ping.id || String(byRide.size), ping))
+
+    // Keep a local rider pin while RTDB catches up after a new request.
+    const localSources = [
+      ...rides,
+      ...offers.filter((offer) => offer.status === 'offered'),
+    ]
+    localSources.forEach((item) => {
+      const key = item.rideId || item.id
+      if (!key || byRide.has(key) || item.origin?.latitude == null) return
+      const shuttle = String(item.vehicleType || '').toLowerCase() === 'shuttle' || item.minimalRequest === true
+      byRide.set(key, {
+        rideId: item.rideId || key,
+        passengerId: item.passengerId,
+        passengerName: item.passengerName || 'Rider',
+        vehicleId: item.vehicleId || vehicleId,
+        vehicleType: item.vehicleType,
+        rideMode: item.rideMode,
+        minimal: shuttle,
+        origin: item.origin,
+        destination: item.destination,
+        localFallback: true,
+      })
+    })
+
+    return [...byRide.values()]
+  }, [pings, vehicleId, rides, offers])
+
+  async function run(key, action, onSuccess) {
+    setBusy(key)
+    setError('')
+    setNotice('')
+    try {
+      const result = await action()
+      await onSuccess?.(result)
+      return result
+    } catch (err) {
+      setError(friendlyMessage(err))
+      return null
+    } finally {
+      setBusy('')
+    }
+  }
+
+  function rideIdentifier(ride) {
+    return ride?.rideId || ride?.id || ''
+  }
+
+  function dismissRide(id) {
+    if (!id) return
+    setDismissedRideIds((current) => new Set(current).add(id))
+  }
+
+  function handleAccept(ride) {
+    const rideId = rideIdentifier(ride)
+    return run(
+      `ride:${rideId}`,
+      () => rideApi.acceptRide(rideId),
+      () => setNotice('Ride claimed. Head to the pickup ping.'),
+    )
+  }
+
+  function handleReject(ride) {
+    const rideId = rideIdentifier(ride)
+    return run(
+      `ride:${rideId}`,
+      () => rideApi.rejectRide(rideId, 'Driver declined'),
+      () => {
+        dismissRide(rideId)
+        setNotice('Offer declined. You are available for the next request.')
+      },
+    )
+  }
+
+  function handleStart(ride) {
+    const rideId = rideIdentifier(ride)
+    const shuttle = String(ride.vehicleType || '').toLowerCase() === 'shuttle'
+    const action = shuttle && ride.pickupConfirmed !== true
+      ? () => rideApi.confirmShuttlePickup(rideId)
+      : () => rideApi.startRide(rideId)
+    const message = shuttle && ride.pickupConfirmed !== true
+      ? 'Seat counted. Start the trip when ready.'
+      : 'Trip started. Your route is live.'
+    return run(`ride:${rideId}`, action, () => setNotice(message))
+  }
+
+  function handleCash(ride) {
+    const rideId = rideIdentifier(ride)
+    return run(
+      `ride:${rideId}`,
+      () => markCashBoarding(rideId),
+      () => setNotice('Cash payment confirmed.'),
+    )
+  }
+
+  function handleComplete(ride) {
+    const rideId = rideIdentifier(ride)
+    return run(`ride:${rideId}`, () => rideApi.completeRide(rideId), () => setNotice('Ride completed.'))
+  }
+
+  function handleCancel(ride) {
+    const rideId = rideIdentifier(ride)
+    return run(
+      `ride:${rideId}`,
+      () => rideApi.cancelRide(rideId, 'Cancelled by driver'),
+      () => {
+        dismissRide(rideId)
+        setNotice('Request cancelled.')
+      },
+    )
+  }
+
+  function handleSaveRoute(event) {
+    event.preventDefault()
+    return run('route', () => upsertShuttleRoute({
+      name: routeForm.name.trim(),
+      originPlaceId: routeForm.origin?.id,
+      destinationPlaceId: routeForm.destination?.id,
+    }), () => {
+      setRouteForm({ name: '', origin: null, destination: null })
+      setNotice('Shuttle route saved.')
+    })
+  }
+
+  const rideStatus = primaryRide?.status || ''
+  const ridePaid = ['paid', 'cash'].includes(primaryRide?.paymentStatus)
+  const rideShuttle = String(primaryRide?.vehicleType || '').toLowerCase() === 'shuttle'
 
   return (
-    <main className="min-h-screen bg-slate-50">
-      <header className="flex items-center justify-between border-b border-slate-200 bg-white px-6 py-4">
-        <div className="font-bold text-beacon-800">RoadBeacon · Driver</div>
-        <div className="flex items-center gap-4">
-          <span className="text-sm text-slate-500">{user?.displayName || user?.email}</span>
-          <button onClick={logout} className="text-sm font-semibold text-slate-600 hover:text-slate-900">Sign out</button>
-        </div>
-      </header>
-
-      <section className="mx-auto max-w-3xl px-6 py-12">
-        <h1 className="text-3xl font-bold text-slate-900">Your vehicle</h1>
-
-        <div className="mt-6 rounded-2xl border border-slate-200 bg-white p-6">
-          {vehicle ? (
-            <>
-              <div className="flex items-center justify-between">
-                <span className={`rounded-full px-3 py-1 text-sm font-semibold ${online ? 'bg-emerald-50 text-emerald-700' : 'bg-slate-100 text-slate-600'}`}>
-                  {seatLabel}
-                </span>
-                <span className="text-sm font-semibold capitalize">{vehicle.type.replace('_', ' ')} · {vehicle.registration}</span>
-              </div>
-
-              <button
-                onClick={() => run(setDriverOnline, 'status', { vehicleId, online: !online })}
-                disabled={busy === 'status'}
-                className={`mt-6 w-full rounded-lg py-3 font-semibold text-white disabled:opacity-60 ${online ? 'bg-slate-700 hover:bg-slate-800' : 'bg-beacon-700 hover:bg-beacon-800'}`}
-              >
-                {busy === 'status' ? 'Updating…' : online ? 'Go offline' : 'Go online'}
-              </button>
-
-              <div className="mt-6 grid gap-4 border-t border-slate-100 pt-6 sm:grid-cols-2">
-                <label className="flex items-center gap-3 text-sm font-medium text-slate-700">
-                  <input
-                    type="checkbox"
-                    checked={vehicle.seatsFull === true}
-                    onChange={(e) => run(setSeatsFull, 'full', { vehicleId, seatsFull: e.target.checked })}
-                    className="h-4 w-4 rounded border-slate-300"
-                  />
-                  Seats full
-                </label>
-
-                <div className="flex items-end gap-2">
-                  <label className="text-sm font-medium text-slate-700">
-                    Onboard count
-                    <input
-                      type="number"
-                      min={0}
-                      max={capacity}
-                      value={onboardInput}
-                      onChange={(e) => setOnboardInput(e.target.value)}
-                      className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2"
-                    />
-                  </label>
-                  <button
-                    onClick={() => run(setOnboardCount, 'onboard', { vehicleId, onboardSeats: Number(onboardInput) })}
-                    disabled={busy === 'onboard'}
-                    className="mb-0 rounded-lg border border-slate-300 px-3 py-2 text-sm font-semibold text-slate-700 hover:bg-slate-50"
-                  >
-                    Save
-                  </button>
-                </div>
-              </div>
-            </>
-          ) : (
-            <p className="text-slate-500">No vehicle found for this account.</p>
-          )}
-        </div>
-
-        {vehicle?.type === 'shuttle' && (
-          <div className="mt-10 rounded-2xl border border-slate-200 bg-white p-6">
-            <h2 className="font-semibold text-slate-900">Shuttle routes</h2>
-            <p className="mt-1 text-sm text-slate-500">Routes are driver-defined. Riders see the destination bus marker on the map.</p>
-
-            {myActiveRun && (
-              <p className="mt-3 rounded-lg bg-emerald-50 p-3 text-sm font-semibold text-emerald-800">
-                Active run to {myActiveRun.destinationMarker?.name || 'destination'}
-              </p>
-            )}
-
-            <div className="mt-4 grid gap-3 sm:grid-cols-3">
-              <label className="text-xs font-medium text-slate-600">
-                Route name
-                <input
-                  value={routeForm.name}
-                  onChange={(e) => setRouteForm((prev) => ({ ...prev, name: e.target.value }))}
-                  className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
-                />
-              </label>
-              <label className="text-xs font-medium text-slate-600">
-                Origin
-                <select
-                  value={routeForm.originPlaceId}
-                  onChange={(e) => setRouteForm((prev) => ({ ...prev, originPlaceId: e.target.value }))}
-                  className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
-                >
-                  <option value="">Select place</option>
-                  {places.map((place) => <option key={place.id} value={place.id}>{place.name}</option>)}
-                </select>
-              </label>
-              <label className="text-xs font-medium text-slate-600">
-                Destination
-                <select
-                  value={routeForm.destinationPlaceId}
-                  onChange={(e) => setRouteForm((prev) => ({ ...prev, destinationPlaceId: e.target.value }))}
-                  className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
-                >
-                  <option value="">Select place</option>
-                  {places.map((place) => <option key={place.id} value={place.id}>{place.name}</option>)}
-                </select>
-              </label>
+    <main className="h-[100dvh] min-h-screen w-full overflow-hidden bg-canvas">
+      <MapCanvas
+        liveVehicles={liveVehicles}
+        onlineVehicles={mapVehicles}
+        pings={relevantPings}
+        runs={activeRuns}
+        places={tab === 'routes' ? places : []}
+        routeOrigin={primaryRide?.origin}
+        routeDestination={primaryRide?.destination}
+        showRoute={Boolean(primaryRide) && ['accepted', 'onboard'].includes(rideStatus)}
+        showPlaces={tab === 'routes'}
+        focusVehicleId={vehicleId}
+        focusPingId={primaryRide?.id || ''}
+        focusToken={focusToken}
+      >
+        <div className="pointer-events-none absolute inset-x-0 top-0 z-20 px-2 pt-[max(0.6rem,var(--rb-safe-top))] sm:px-4">
+          <div className="rb-card pointer-events-auto mx-auto flex max-w-3xl items-center gap-3 px-3 py-2 !bg-white/97 sm:px-4">
+            <Link to="/" className="shrink-0 rounded-xl px-1 py-1" aria-label="RoadBeacon home">
+              <span className="relative inline-flex h-8 w-8 items-center justify-center rounded-xl bg-amber-500"><span className="h-2.5 w-2.5 rounded-full bg-white" /></span>
+            </Link>
+            <div className="min-w-0 flex-1">
+              <p className="truncate text-sm font-extrabold text-slate-900">Driver · UG Legon</p>
+              <p className="truncate text-[11px] font-semibold text-slate-500">{vehicle?.registration || vehicle?.type || 'Your vehicle'} · {seatLabel}</p>
             </div>
-            <button
-              onClick={() => run(upsertShuttleRoute, 'route', routeForm)}
-              disabled={busy === 'route' || !routeForm.name || !routeForm.originPlaceId || !routeForm.destinationPlaceId}
-              className="mt-3 rounded-lg border border-slate-300 px-4 py-2 text-sm font-semibold text-slate-700 hover:bg-slate-50 disabled:opacity-60"
-            >
-              {busy === 'route' ? 'Saving…' : 'Save route'}
-            </button>
+            <div className="flex shrink-0 items-center gap-1.5">
+              <Pill tone={online ? 'green' : 'neutral'}>
+                <span className={`h-1.5 w-1.5 rounded-full ${online ? 'bg-emerald-500' : 'bg-slate-400'}`} />
+                {online ? 'Online' : 'Offline'}
+              </Pill>
+              <SettingsLink />
+              <ProfileLink />
+            </div>
+          </div>
+        </div>
 
-            <div className="mt-4 space-y-2">
-              {myRoutes.length === 0 && <p className="text-sm text-slate-500">No routes saved yet.</p>}
-              {myRoutes.map((route) => (
-                <div key={route.id} className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-100 p-3 text-sm">
-                  <span className="font-medium text-slate-800">{route.name} · to {route.destination?.name}</span>
-                  {myActiveRun?.routeId === route.id ? (
+        <RequestPopup
+          ride={popupRide}
+          busy={Boolean(popupRide) && busy === `ride:${rideIdentifier(popupRide)}`}
+          onAccept={() => handleAccept(popupRide)}
+          onReject={() => handleReject(popupRide)}
+          onStart={() => handleStart(popupRide)}
+          onConfirmPickup={() => handleStart(popupRide)}
+          onCash={() => handleCash(popupRide)}
+          onComplete={() => handleComplete(popupRide)}
+          onCancel={() => handleCancel(popupRide)}
+          onDismiss={() => dismissRide(rideIdentifier(popupRide))}
+          onLocate={() => setFocusToken((value) => value + 1)}
+        />
+
+        <TripStartedAlert rideId={primaryRide?.id} startedAt={primaryRide?.tripStartedAt} title="Trip started" />
+        <RideEndedAlert
+          rideId={endedFeedback?.rideId}
+          status={endedFeedback?.status}
+          reason={endedFeedback?.reason}
+          audience="driver"
+          onClose={() => setEndedFeedback(null)}
+        />
+
+        <div className="pointer-events-none absolute bottom-[min(62dvh,570px)] left-1/2 z-30 w-[min(92vw,380px)] -translate-x-1/2">
+          <div className="pointer-events-auto flex justify-center">
+            <Toast
+              message={error || notice}
+              kind={error ? 'error' : undefined}
+              onDismiss={() => {
+                setError('')
+                setNotice('')
+              }}
+            />
+          </div>
+        </div>
+
+        <div className="absolute inset-x-0 bottom-0 z-20 px-2 pb-2 sm:px-4 sm:pb-4">
+          <Sheet
+            title="Driver controls"
+            action={<Pill tone="amber">{vehicle?.type?.replace('_', ' ') || 'cab'}</Pill>}
+            draggable
+            collapsedHeight="30dvh"
+            expandedHeight="80dvh"
+          >
+            <div className="mb-3 grid grid-cols-3 gap-1 rounded-xl bg-slate-100 p-1">
+              {TABS.map(({ id, label, icon: Icon }) => (
+                <button
+                  key={id}
+                  type="button"
+                  onClick={() => setTab(id)}
+                  aria-pressed={tab === id}
+                  className={`flex min-h-[46px] flex-col items-center justify-center gap-0.5 rounded-lg text-[11px] font-extrabold transition ${
+                    tab === id ? 'bg-white text-amber-700 shadow-sm' : 'text-slate-500'
+                  }`}
+                >
+                  <Icon size={16} /> {label}
+                </button>
+              ))}
+            </div>
+
+            {tab === 'work' && (
+              <div className="space-y-2.5 pb-2">
+                <ToggleTile
+                  checked={online}
+                  busy={busy === 'status'}
+                  disabled={!vehicle}
+                  icon={Car}
+                  title={online ? (ownLiveLocation ? 'You are live on the map' : 'Online — waiting for GPS') : 'Go online to get rides'}
+                  subtitle={online ? (ownLiveLocation ? 'Your real GPS is visible to riders' : 'Allow location access to appear on the map') : 'Riders cannot see you yet'}
+                  onChange={(next) => run('status', () => setDriverOnline({ vehicleId, online: next }), () => setNotice(next ? 'You are online.' : 'You are offline.'))}
+                />
+
+                {primaryRide ? (
+                  <div className="rounded-2xl border border-amber-100 bg-amber-50/60 p-3">
+                    <div className="flex items-start justify-between gap-2">
+                      <div className="min-w-0">
+                        <p className="truncate text-sm font-black text-slate-900">
+                          {primaryRide.passengerName || 'Rider'} · {primaryRide.rideTypeLabel || (rideShuttle ? 'Shuttle' : 'Ride')}
+                        </p>
+                        <p className="truncate text-[11px] font-semibold text-slate-600">
+                          {primaryRide.originName || primaryRide.origin?.name} → {primaryRide.destinationName || primaryRide.destination?.name}
+                        </p>
+                      </div>
+                      <Pill tone={rideStatus === 'onboard' ? 'green' : 'amber'}>{rideStatus}</Pill>
+                    </div>
+                    <div className="mt-2 grid grid-cols-2 gap-2">
+                      {rideStatus === 'requested' && primaryRide.rideMode === 'solo' && (
+                        <>
+                          <button type="button" disabled={busy} onClick={() => handleAccept(primaryRide)} className="rb-primary !min-h-[42px] !text-xs"><CheckCircle2 size={14} /> Accept</button>
+                          <button type="button" disabled={busy} onClick={() => handleReject(primaryRide)} className="rb-secondary !min-h-[42px] !text-xs !text-red-600">Reject</button>
+                        </>
+                      )}
+                      {rideShuttle && rideStatus !== 'onboard' && primaryRide.pickupConfirmed !== true && (
+                        <button type="button" disabled={busy} onClick={() => handleStart(primaryRide)} className="rb-primary col-span-2 !min-h-[42px] !text-xs"><CheckCircle2 size={14} /> I'm in — count seat</button>
+                      )}
+                      {rideStatus !== 'onboard' && (!rideShuttle || primaryRide.pickupConfirmed === true) && (
+                        <button type="button" disabled={busy} onClick={() => handleStart(primaryRide)} className="rb-primary col-span-2 !min-h-[42px] !text-xs"><Play size={14} /> Start trip</button>
+                      )}
+                      {rideStatus === 'onboard' && !ridePaid && (
+                        <button type="button" disabled={busy} onClick={() => handleCash(primaryRide)} className="rb-secondary !min-h-[42px] !text-xs"><Banknote size={14} /> Confirm cash</button>
+                      )}
+                      {rideStatus === 'onboard' && (
+                        <button type="button" disabled={busy || !ridePaid} onClick={() => handleComplete(primaryRide)} className="rb-primary !min-h-[42px] !text-xs"><CheckCircle2 size={14} /> Complete</button>
+                      )}
+                      {['requested', 'accepted'].includes(rideStatus) && (
+                        <button type="button" disabled={busy} onClick={() => handleCancel(primaryRide)} className="rb-secondary col-span-2 !min-h-[40px] !text-[11px] !text-red-600">Cancel request</button>
+                      )}
+                    </div>
+                  </div>
+                ) : (
+                  <div className="rounded-xl bg-slate-50 px-3 py-2.5 text-[11px] font-bold text-slate-500">
+                    No active ride. Stay online to receive the next request.
+                  </div>
+                )}
+
+                <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-red-100 bg-red-50/70 px-3 py-2">
+                  <p className="text-[11px] font-bold text-red-800">
+                    {relevantPings.length
+                      ? `${relevantPings.length} rider ping${relevantPings.length === 1 ? '' : 's'} on the map`
+                      : 'Rider pings appear here as small map markers'}
+                  </p>
+                  {relevantPings.length > 0 && (
                     <button
-                      onClick={() => run(endShuttleRun, 'end', myActiveRun.runId)}
-                      disabled={busy === 'end'}
-                      className="rounded-lg bg-slate-700 px-3 py-1.5 text-xs font-semibold text-white"
+                      type="button"
+                      onClick={() => setFocusToken((value) => value + 1)}
+                      className="inline-flex min-h-[36px] items-center gap-1.5 rounded-lg border border-red-200 bg-white px-2.5 text-[10px] font-extrabold text-red-700"
                     >
-                      End run
-                    </button>
-                  ) : (
-                    <button
-                      onClick={() => run(startShuttleRun, 'start', { vehicleId, routeId: route.id })}
-                      disabled={busy === 'start' || !online}
-                      className="rounded-lg bg-beacon-700 px-3 py-1.5 text-xs font-semibold text-white disabled:opacity-60"
-                    >
-                      Start run
+                      <Crosshair size={13} /> Locate
                     </button>
                   )}
                 </div>
-              ))}
-            </div>
-          </div>
-        )}
 
-        <div className="mt-10 rounded-2xl border border-slate-200 bg-white p-6">
-          <h2 className="font-semibold text-slate-900">Payout account</h2>
-          {user?.profile?.paystackSubaccountCode ? (
-            <p className="mt-2 text-sm text-emerald-700">
-              Registered: {user.profile.paystackSubaccountCode}
-              {user.profile.subaccountVerified ? ' · verified' : ' · awaiting verification'}
-            </p>
-          ) : (
-            <>
-              <p className="mt-1 text-sm text-slate-500">Paystack handles KYC. Do not upload Ghana Card images or selfies to Firebase.</p>
-              <div className="mt-3 grid gap-3 sm:grid-cols-2">
-                {Object.entries(payout).map(([field, value]) => (
-                  <label key={field} className="text-xs font-medium capitalize text-slate-600">
-                    {field.replace(/([A-Z])/g, ' $1')}
-                    <input
-                      value={value}
-                      onChange={(e) => setPayout((prev) => ({ ...prev, [field]: e.target.value }))}
-                      className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
-                    />
-                  </label>
-                ))}
-              </div>
-              <button
-                onClick={() => run(createDriverSubaccount, 'payout', payout)}
-                disabled={busy === 'payout'}
-                className="mt-4 rounded-lg border border-slate-300 px-4 py-2 text-sm font-semibold text-slate-700 hover:bg-slate-50"
-              >
-                {busy === 'payout' ? 'Registering…' : 'Register payout account'}
-              </button>
-            </>
-          )}
-        </div>
-
-        <div className="mt-10 rounded-2xl border border-slate-200 bg-white p-6">
-          <h2 className="font-semibold text-slate-900">Scan boarding token</h2>
-          <p className="mt-1 text-sm text-slate-500">QR is optional — the in-app Pay button always works.</p>
-          <div className="mt-3 flex gap-2">
-            <input
-              value={scanToken}
-              onChange={(e) => setScanToken(e.target.value)}
-              placeholder="Paste or scan token"
-              className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
-            />
-            <button
-              onClick={() => run(recordScan, 'scan', scanToken.trim())}
-              disabled={busy === 'scan' || !scanToken.trim()}
-              className="rounded-lg bg-beacon-700 px-4 py-2 text-sm font-semibold text-white disabled:opacity-60"
-            >
-              {busy === 'scan' ? 'Checking…' : 'Board'}
-            </button>
-          </div>
-        </div>
-
-        <div className="mt-10">
-          <h2 className="text-xl font-bold text-slate-900">Ride requests</h2>
-          <div className="mt-4 space-y-3">
-            {rides.length === 0 && <p className="text-sm text-slate-500">No active rides.</p>}
-            {rides.map((ride) => (
-              <div key={ride.id} className="rounded-xl border border-slate-200 bg-white p-4">
-                <div className="flex flex-wrap items-center justify-between gap-3">
-                  <div>
-                    <p className="font-semibold text-slate-900">{ride.originName || ride.origin?.name} → {ride.destinationName || ride.destination?.name}</p>
-                    <p className="text-sm text-slate-500 capitalize">
-                      {ride.rideMode} · {ride.requestedSeats} seat(s) · {ride.status} · payment: {ride.paymentStatus || 'unpaid'}
-                    </p>
+                <div className="rounded-2xl border border-slate-200 bg-white p-3">
+                  <SectionTitle
+                    title="Seats & onboard count"
+                    subtitle={vehicle?.seatsFull ? 'Marked as full — no new requests' : `${effectiveOnboard}/${capacity} counted`}
+                  />
+                  <div className="flex flex-wrap items-center justify-between gap-3">
+                    <CountStepper value={onboardInput} onChange={setOnboardInput} max={capacity || 100} label="Onboard" />
+                    <button
+                      type="button"
+                      disabled={busy === 'onboard'}
+                      onClick={() => run('onboard', () => rideApi.setOnboardCount({ vehicleId, onboardSeats: Number(onboardInput) }), () => setNotice('Onboard count saved.'))}
+                      className="rb-secondary !min-h-[44px] !px-4 !text-xs"
+                    >
+                      Save count
+                    </button>
                   </div>
-                  <div className="flex gap-2">
-                    {ride.status === 'requested' && (
-                      <>
-                        <button onClick={() => run(acceptRide, ride.id, ride.id)} disabled={busy === ride.id} className="rounded-lg bg-beacon-700 px-3 py-2 text-sm font-semibold text-white disabled:opacity-60">Accept</button>
-                        <button onClick={() => run(cancelRide, ride.id, ride.id)} disabled={busy === ride.id} className="rounded-lg border border-slate-300 px-3 py-2 text-sm font-semibold text-slate-700">Cancel</button>
-                      </>
-                    )}
-                    {ride.status === 'accepted' && (
-                      <>
-                        {ride.paymentStatus === 'paid' && (
-                          <button onClick={() => run(boardRider, ride.id, ride.id)} disabled={busy === ride.id} className="rounded-lg bg-beacon-700 px-3 py-2 text-sm font-semibold text-white disabled:opacity-60">Board</button>
-                        )}
-                        {!['paid', 'cash'].includes(ride.paymentStatus) && (
-                          <button onClick={() => run(markCashBoarding, ride.id, ride.id)} disabled={busy === ride.id} className="rounded-lg border border-amber-300 bg-amber-50 px-3 py-2 text-sm font-semibold text-amber-800">Cash boarding</button>
-                        )}
-                        <button onClick={() => run(completeRide, ride.id, ride.id)} disabled={busy === ride.id} className="rounded-lg border border-slate-300 px-3 py-2 text-sm font-semibold text-slate-700">Complete</button>
-                      </>
-                    )}
-                    {ride.status === 'onboard' && (
-                      <button onClick={() => run(completeRide, ride.id, ride.id)} disabled={busy === ride.id} className="rounded-lg bg-beacon-700 px-3 py-2 text-sm font-semibold text-white disabled:opacity-60">Complete</button>
-                    )}
-                  </div>
+                  <button
+                    type="button"
+                    disabled={busy === 'full'}
+                    onClick={() => run('full', () => rideApi.setSeatsFull({ vehicleId, seatsFull: vehicle?.seatsFull !== true }), () => setNotice('Seats full status updated.'))}
+                    className={`mt-2 flex min-h-[44px] w-full items-center justify-center gap-2 rounded-xl border-2 text-xs font-extrabold transition ${
+                      vehicle?.seatsFull ? 'border-amber-400 bg-amber-50 text-amber-800' : 'border-slate-100 bg-white text-slate-600'
+                    }`}
+                  >
+                    <CheckCircle2 size={16} /> {vehicle?.seatsFull ? 'Seats are full — tap to reopen' : 'Mark seats full'}
+                  </button>
                 </div>
-              </div>
-            ))}
-          </div>
-        </div>
 
-        {gpsError && <p className="mt-6 rounded-lg bg-amber-50 p-3 text-sm text-amber-800">GPS: {gpsError}</p>}
-        {error && <p className="mt-6 rounded-lg bg-red-50 p-3 text-sm text-red-700">{error}</p>}
-      </section>
+                {rides.length > 1 && (
+                  <div>
+                    <SectionTitle title="Other active rides" subtitle={`${rides.length} in progress`} />
+                    <div className="space-y-2">
+                      {rides.filter((ride) => ride.id !== primaryRide?.id).map((ride) => (
+                        <div key={ride.id} className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-200 bg-white p-3">
+                          <div className="min-w-0">
+                            <p className="truncate text-xs font-extrabold text-slate-900">{ride.passengerName || 'Rider'} · {ride.destinationName || ride.destination?.name}</p>
+                            <p className="text-[10px] font-semibold capitalize text-slate-500">{ride.rideMode} · {ride.status}</p>
+                          </div>
+                          <button type="button" onClick={() => handleStart(ride)} className="rb-secondary !min-h-[38px] !px-3 !text-xs">Start</button>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
+
+                {gpsError && <Notice kind="error">GPS: {gpsError}</Notice>}
+                {!vehicle && <Notice>Assign a vehicle to this driver account to go online.</Notice>}
+              </div>
+            )}
+
+            {tab === 'routes' && (
+              <div className="space-y-3 pb-2">
+                {myActiveRun && (
+                  <div className="flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-emerald-200 bg-emerald-50 p-3">
+                    <div>
+                      <p className="text-sm font-extrabold text-emerald-900">Run active → {myActiveRun.destinationMarker?.name || 'destination'}</p>
+                      <p className="text-[11px] font-semibold text-emerald-700">Riders can see your bus marker.</p>
+                    </div>
+                    <button
+                      type="button"
+                      disabled={busy === 'end'}
+                      onClick={() => run('end', () => endShuttleRun(myActiveRun.runId || myActiveRun.id), () => setNotice('Shuttle run ended.'))}
+                      className="rb-secondary !min-h-[42px] !px-3 !text-xs"
+                    >
+                      End run
+                    </button>
+                  </div>
+                )}
+
+                <form onSubmit={handleSaveRoute} className="rounded-2xl border border-slate-200 bg-white p-3">
+                  <SectionTitle title="New shuttle route" subtitle="Choose origin and destination from campus places." />
+                  <Field label="Route name" value={routeForm.name} onChange={(event) => setRouteForm((prev) => ({ ...prev, name: event.target.value }))} placeholder="e.g. Commonwealth → Gate" />
+                  <div className="mt-3 grid gap-2 sm:grid-cols-2">
+                    <PlacePicker
+                      label="Origin"
+                      compact
+                      tone="green"
+                      value={routeForm.origin}
+                      places={places}
+                      onChange={(origin) => setRouteForm((prev) => ({ ...prev, origin }))}
+                    />
+                    <PlacePicker
+                      label="Destination"
+                      compact
+                      value={routeForm.destination}
+                      places={places}
+                      onChange={(destination) => setRouteForm((prev) => ({ ...prev, destination }))}
+                    />
+                  </div>
+                  <button
+                    type="submit"
+                    disabled={busy === 'route' || !routeForm.name.trim() || !routeForm.origin || !routeForm.destination}
+                    className="rb-secondary mt-3 w-full !text-xs"
+                  >
+                    {busy === 'route' ? 'Saving…' : 'Save shuttle route'}
+                  </button>
+                </form>
+
+                {myRoutes.length === 0 ? (
+                  <p className="rounded-xl bg-slate-50 p-3 text-xs font-semibold text-slate-500">No routes saved yet.</p>
+                ) : (
+                  <div className="space-y-2">
+                    {myRoutes.map((route) => {
+                      const isActive = myActiveRun?.routeId === route.id
+                      return (
+                        <div key={route.id} className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-200 bg-white p-3">
+                          <div className="min-w-0">
+                            <p className="truncate text-xs font-extrabold text-slate-900">{route.name}</p>
+                            <p className="truncate text-[10px] font-semibold text-slate-500">To {route.destination?.name || 'campus'}</p>
+                          </div>
+                          <button
+                            type="button"
+                            disabled={busy === (isActive ? 'end' : 'start') || (!isActive && !online)}
+                            onClick={() => run(
+                              isActive ? 'end' : 'start',
+                              () => isActive ? endShuttleRun(myActiveRun.runId || myActiveRun.id) : startShuttleRun({ vehicleId, routeId: route.id }),
+                              () => setNotice(isActive ? 'Run ended.' : 'Shuttle run started.'),
+                            )}
+                            className={isActive ? 'rb-secondary !min-h-[40px] !px-3 !text-xs' : 'rb-primary !min-h-[40px] !px-3 !text-xs'}
+                          >
+                            {isActive ? 'End run' : 'Start run'}
+                          </button>
+                        </div>
+                      )
+                    })}
+                  </div>
+                )}
+              </div>
+            )}
+
+            {tab === 'tools' && (
+              <div className="space-y-3 pb-2">
+                <form
+                  onSubmit={(event) => {
+                    event.preventDefault()
+                    run('scan', () => recordScan(scanToken.trim()), () => {
+                      setScanToken('')
+                      setNotice('Boarding token accepted.')
+                    })
+                  }}
+                  className="rounded-2xl border border-slate-200 bg-white p-3"
+                >
+                  <SectionTitle title="Scan boarding token" subtitle="QR is optional — the rider's Pay button works too." />
+                  <div className="flex flex-col gap-2 sm:flex-row">
+                    <input
+                      value={scanToken}
+                      onChange={(event) => setScanToken(event.target.value)}
+                      placeholder="Paste or scan token"
+                      className="rb-input"
+                    />
+                    <button type="submit" disabled={busy === 'scan' || !scanToken.trim()} className="rb-primary shrink-0 !min-h-[46px] !text-sm">
+                      {busy === 'scan' ? 'Checking…' : 'Board'}
+                    </button>
+                  </div>
+                </form>
+
+                <div className="grid gap-2 sm:grid-cols-2">
+                  <ChoiceTile
+                    compact
+                    icon={Navigation}
+                    title="Open full map"
+                    subtitle="Places, vehicles and pings"
+                    onClick={() => { window.location.hash = '#/map' }}
+                  />
+                  <ChoiceTile
+                    compact
+                    icon={Clock}
+                    title="GPS status"
+                    subtitle={gpsError || (online ? 'Broadcasting every 3s' : 'Off while you are offline')}
+                    onClick={() => setTab('work')}
+                  />
+                </div>
+
+                <div className="rounded-xl bg-slate-50 p-3 text-[11px] font-semibold text-slate-500">
+                  Payout settings now live under <Link to="/settings" className="font-extrabold text-amber-700">Settings</Link>, away from the map.
+                </div>
+                <AdminLink user={user} className="w-full !justify-center" />
+              </div>
+            )}
+          </Sheet>
+        </div>
+      </MapCanvas>
     </main>
   )
 }

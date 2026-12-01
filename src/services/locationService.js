@@ -5,7 +5,13 @@ import { functions, rtdb } from '../firebase/config'
 export function subscribeLiveLocations(callback) {
   return onValue(ref(rtdb, 'liveLocations'), (snapshot) => {
     const value = snapshot.val() || {}
-    callback(Object.values(value))
+    // Ignore legacy demo points as well as malformed records. Only a real
+    // broadcast from an authenticated driver may produce a vehicle marker.
+    callback(Object.values(value).filter((item) => (
+      item?.demo !== true
+      && Number.isFinite(Number(item?.latitude))
+      && Number.isFinite(Number(item?.longitude))
+    )))
   })
 }
 

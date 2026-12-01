@@ -2,15 +2,246 @@
 @tailwind components;
 @tailwind utilities;
 
+:root {
+  color-scheme: light;
+  --rb-safe-bottom: env(safe-area-inset-bottom, 0px);
+  --rb-safe-top: env(safe-area-inset-top, 0px);
+}
+
 html,
 body,
 #root {
-  height: 100%;
+  min-height: 100%;
+}
+
+html {
+  background-color: #fffdf8;
 }
 
 body {
   margin: 0;
   font-family: ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
-  background-color: #f8fafc;
+  background-color: #fffdf8;
   color: #0f172a;
+  -webkit-font-smoothing: antialiased;
+  text-rendering: optimizeLegibility;
+}
+
+@layer components {
+  .rb-card {
+    @apply rounded-2xl border border-amber-100/80 bg-white/95 shadow-card backdrop-blur;
+  }
+
+  .rb-card-flat {
+    @apply rounded-2xl border border-slate-200/80 bg-white;
+  }
+
+  .rb-sheet {
+    @apply rounded-t-3xl border border-amber-100 bg-white/95 shadow-float backdrop-blur-md;
+    padding-bottom: max(1rem, var(--rb-safe-bottom));
+  }
+
+  .rb-primary {
+    @apply inline-flex min-h-[52px] items-center justify-center gap-2 rounded-xl bg-amber-500 px-5 text-base font-extrabold text-white shadow-sm transition hover:bg-amber-600 focus:outline-none focus:ring-4 focus:ring-amber-200 disabled:cursor-not-allowed disabled:opacity-50 active:scale-[0.99];
+  }
+
+  .rb-secondary {
+    @apply inline-flex min-h-[52px] items-center justify-center gap-2 rounded-xl border border-slate-200 bg-white px-5 text-sm font-bold text-slate-700 transition hover:border-amber-300 hover:bg-amber-50 focus:outline-none focus:ring-4 focus:ring-amber-100 disabled:cursor-not-allowed disabled:opacity-50;
+  }
+
+  .rb-chip {
+    @apply inline-flex min-h-[44px] items-center justify-center gap-2 rounded-xl border border-slate-200 bg-white px-3 text-sm font-semibold text-slate-700 transition hover:border-amber-300 focus:outline-none focus:ring-4 focus:ring-amber-100 disabled:cursor-not-allowed disabled:opacity-50;
+  }
+
+  .rb-input {
+    @apply w-full rounded-xl border border-slate-200 bg-white px-4 py-3 text-sm font-medium text-slate-900 outline-none transition placeholder:text-slate-400 focus:border-amber-400 focus:ring-4 focus:ring-amber-100;
+  }
+
+  .rb-label {
+    @apply mb-1.5 block text-xs font-bold uppercase tracking-wider text-slate-500;
+  }
+
+  .rb-pill {
+    @apply inline-flex items-center gap-1.5 rounded-full px-3 py-1.5 text-xs font-bold;
+  }
+
+  /* Fare amounts are content, not status pills: light surface, dark numerals. */
+  .rb-money {
+    @apply block text-2xl font-black tracking-tight text-slate-900;
+  }
+
+  .rb-overlay {
+    @apply pointer-events-none absolute inset-0 z-[5];
+  }
+
+  .rb-overlay > * {
+    @apply pointer-events-auto;
+  }
+}
+
+/* MapLibre chrome, tuned to the white + amber shell. */
+.maplibregl-ctrl-group {
+  border-radius: 14px !important;
+  box-shadow: 0 8px 24px rgba(15, 23, 42, 0.12) !important;
+  overflow: hidden;
+}
+
+.maplibregl-ctrl-group button {
+  width: 40px !important;
+  height: 40px !important;
+}
+
+.maplibregl-ctrl-attrib {
+  border-radius: 10px 0 0 0;
+  font-size: 10px;
+}
+
+.rb-map-marker {
+  /* MapLibre projects markers from the map origin; keep the element absolute
+     so custom styles never return it to normal document flow. */
+  position: absolute;
+  top: 0;
+  left: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 9999px;
+  border: 3px solid #fff;
+  color: #fff;
+  font-size: 17px;
+  font-weight: 800;
+  line-height: 1;
+  box-shadow: 0 4px 14px rgba(15, 23, 42, 0.3);
+  cursor: pointer;
+  user-select: none;
+  will-change: transform;
+  backface-visibility: hidden;
+}
+
+.rb-map-marker svg {
+  display: block;
+  flex: none;
+}
+
+.rb-map-marker--vehicle {
+  background-image: radial-gradient(circle at 35% 25%, rgba(255, 255, 255, 0.28), transparent 58%);
+}
+
+.rb-map-marker__glyph {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: inherit;
+  line-height: 1;
+}
+
+.rb-map-marker__label {
+  position: absolute;
+  left: 50%;
+  top: calc(100% + 7px);
+  z-index: 2;
+  transform: translateX(-50%);
+  white-space: nowrap;
+  border-radius: 9999px;
+  border: 1px solid rgba(15, 23, 42, 0.12);
+  padding: 2px 7px;
+  font-size: 9px;
+  font-weight: 900;
+  letter-spacing: 0.06em;
+  box-shadow: 0 4px 12px rgba(15, 23, 42, 0.18);
+}
+
+.rb-map-marker__label--amber {
+  background: #fffbeb;
+  color: #92400e;
+}
+
+.rb-map-marker__label--red {
+  background: #fff1f2;
+  color: #be123c;
+}
+
+.rb-map-marker--static {
+  cursor: default;
+}
+
+.rb-map-marker--pulse::after {
+  content: '';
+  position: absolute;
+  inset: -8px;
+  border-radius: 9999px;
+  border: 2px solid rgba(245, 158, 11, 0.55);
+  animation: rb-pulse 1.8s ease-out infinite;
+}
+
+@keyframes rb-pulse {
+  0% { transform: scale(0.8); opacity: 0.9; }
+  100% { transform: scale(1.5); opacity: 0; }
+}
+
+/* Native <dialog> renders in the browser top layer, above sheets/dropdowns. */
+.rb-dialog {
+  width: min(92vw, 420px);
+  max-height: min(86dvh, 720px);
+  margin: auto;
+  padding: 0;
+  overflow: auto;
+  border: 1px solid rgba(253, 230, 138, 0.9);
+  border-radius: 24px;
+  background: #fffdf8;
+  color: #0f172a;
+  box-shadow: 0 28px 80px rgba(15, 23, 42, 0.28);
+}
+
+.rb-dialog--md {
+  width: min(94vw, 560px);
+}
+
+.rb-dialog::backdrop {
+  background: rgba(15, 23, 42, 0.34);
+  backdrop-filter: blur(2px);
+}
+
+.rb-dialog[open] {
+  animation: rb-dialog-in 180ms ease-out;
+}
+
+@keyframes rb-dialog-in {
+  from { opacity: 0; transform: translateY(10px) scale(0.985); }
+  to { opacity: 1; transform: translateY(0) scale(1); }
+}
+
+.rb-map-popup {
+  padding: 6px 10px;
+  border-radius: 10px;
+  background: #fff;
+  color: #0f172a;
+  font-size: 12px;
+  font-weight: 600;
+  box-shadow: 0 8px 24px rgba(15, 23, 42, 0.16);
+}
+
+.rb-hide-scrollbar {
+  scrollbar-width: none;
+}
+
+.rb-hide-scrollbar::-webkit-scrollbar {
+  display: none;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    scroll-behavior: auto !important;
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
+
+  .rb-map-marker--pulse::after {
+    display: none;
+  }
 }

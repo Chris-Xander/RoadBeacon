@@ -5,7 +5,7 @@ function homeFor(user) {
   if (!user) return '/login'
   if (user.platformAdmin || user.role === 'platformAdmin') return '/admin'
   if (user.role === 'driver' || user.role === 'operator') return '/driver'
-  return '/rider'
+  return '/plan'
 }
 
 export default function ProtectedRoute({ children, allowedRoles }) {

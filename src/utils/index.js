@@ -4,7 +4,7 @@ export function pesewasToGhs(amount) {
 
 export function calculateFareBreakdown({
   baseFarePesewas,
-  platformFeePesewas = 800,
+  platformFeePesewas = 80,
   processingRate = 0.0195,
 }) {
   const base = Number(baseFarePesewas || 0)

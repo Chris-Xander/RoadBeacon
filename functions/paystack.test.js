@@ -4,12 +4,12 @@ import { createHmac } from 'node:crypto'
 
 describe('computeFareBreakdown', () => {
   it('grosses up the fee so settlement covers fare plus platform fee', () => {
-    const result = computeFareBreakdown(350, 800, 0.0195)
-    expect(result.settlementPesewas).toBe(1150)
+    const result = computeFareBreakdown(350, 80, 0.0195)
+    expect(result.settlementPesewas).toBe(430)
     expect(result.driverSharePesewas).toBe(350)
-    expect(result.platformNetPesewas).toBe(800)
-    expect(result.totalPayablePesewas).toBeGreaterThan(1150)
-    expect(result.totalPayablePesewas - result.processingFeePesewas).toBe(1150)
+    expect(result.platformNetPesewas).toBe(80)
+    expect(result.totalPayablePesewas).toBeGreaterThan(430)
+    expect(result.totalPayablePesewas - result.processingFeePesewas).toBe(430)
   })
 })
 

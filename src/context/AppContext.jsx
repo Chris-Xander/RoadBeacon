@@ -8,11 +8,28 @@ export function AppProvider({ children }) {
   const [authChecked, setAuthChecked] = useState(false)
 
   useEffect(() => {
-    const unsubscribe = authService.onAuthChange((session) => {
-      setUser(session)
-      setAuthChecked(true)
-    })
-    return unsubscribe
+    let unsubscribe = () => {}
+    let active = true
+
+    authService
+      .onAuthChange((session) => {
+        if (!active) return
+        setUser(session)
+        setAuthChecked(true)
+      })
+      .then((stop) => {
+        if (active) unsubscribe = stop
+        else stop()
+      })
+      .catch((error) => {
+        console.error('Failed to listen for auth changes', error)
+        if (active) setAuthChecked(true)
+      })
+
+    return () => {
+      active = false
+      unsubscribe()
+    }
   }, [])
 
   const refreshSession = useCallback(async () => {

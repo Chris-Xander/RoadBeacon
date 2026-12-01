@@ -8,7 +8,15 @@ const { getFirestore, FieldValue } = require('firebase-admin/firestore');
 const { getDatabase, ServerValue } = require('firebase-admin/database');
 const { getAuth } = require('firebase-admin/auth');
 
-initializeApp();
+// Pin the project so local emulator startup never waits on cloud metadata.
+// Deployed Cloud Functions always provide GCLOUD_PROJECT.
+const projectId = process.env.GCLOUD_PROJECT || process.env.FIREBASE_PROJECT_ID;
+initializeApp(projectId ? {
+  projectId,
+  databaseURL: process.env.DATABASE_URL
+    || process.env.FIREBASE_DATABASE_URL
+    || `https://${projectId}-default-rtdb.firebaseio.com`,
+} : undefined);
 
 const db = getFirestore();
 const authAdmin = getAuth();
@@ -88,11 +96,22 @@ function validateVehicle(data) {
 }
 
 async function createAuthUser({ email, password, displayName }, role, extraClaims = {}) {
-  const userRecord = await authAdmin.createUser({
-    email,
-    password,
-    displayName,
-  });
+  let userRecord;
+  try {
+    userRecord = await authAdmin.createUser({
+      email,
+      password,
+      displayName,
+    });
+  } catch (error) {
+    if (error.code === 'auth/email-already-exists') {
+      throw new HttpsError(
+        'already-exists',
+        'An account with this email already exists. Please sign in instead.',
+      );
+    }
+    throw error;
+  }
 
   await authAdmin.setCustomUserClaims(userRecord.uid, {
     role,
@@ -102,10 +121,36 @@ async function createAuthUser({ email, password, displayName }, role, extraClaim
   return userRecord;
 }
 
+async function assertEmailAvailable(email) {
+  let authUser = null;
+  try {
+    authUser = await authAdmin.getUserByEmail(email);
+  } catch (error) {
+    if (error.code !== 'auth/user-not-found') throw error;
+  }
+
+  const profileSnap = await db.collection('users').where('email', '==', email).limit(1).get();
+  const existingRole = profileSnap.empty ? null : profileSnap.docs[0].get('role');
+
+  if (authUser || !profileSnap.empty) {
+    if (existingRole === ROLES.DRIVER) {
+      throw new HttpsError(
+        'already-exists',
+        'This email is already registered as a driver. Sign in to your driver account.',
+      );
+    }
+    throw new HttpsError(
+      'already-exists',
+      'An account with this email already exists. Please sign in instead.',
+    );
+  }
+}
+
 exports.signupRider = onCall(async (request) => {
   const credentials = validateCredentials(request.data || {});
   const phone = String(request.data.phone || '').trim();
 
+  await assertEmailAvailable(credentials.email);
   const userRecord = await createAuthUser(credentials, ROLES.RIDER);
 
   await db.collection('users').doc(userRecord.uid).set({
@@ -126,6 +171,7 @@ exports.signupDriver = onCall(async (request) => {
   const phone = String(request.data.phone || '').trim();
   const vehicle = validateVehicle(request.data.vehicle || {});
 
+  await assertEmailAvailable(credentials.email);
   const userRecord = await createAuthUser(credentials, ROLES.DRIVER);
 
   const operatorRef = db.collection('operators').doc();
@@ -219,6 +265,13 @@ exports.setDriverOnline = onCall(async (request) => {
     online,
     updatedAt: now(),
   });
+
+  // Going online never creates a map position. The driver appears only after
+  // the browser sends a real GPS fix through updateDriverLocation. Going
+  // offline removes the live position so no stale marker is left behind.
+  if (!online) {
+    await rtdb().ref(`liveLocations/${vehicleId}`).remove();
+  }
 
   return { vehicleId, online };
 });
@@ -333,6 +386,48 @@ const RIDE_STATUS = Object.freeze({
 });
 
 const RIDE_MODES = Object.freeze(['shared', 'solo']);
+const RIDE_TYPES = Object.freeze(['shuttle', 'shared', 'solo']);
+
+function normalizeRideType(data) {
+  const raw = String(data?.rideType || data?.category || '').trim().toLowerCase();
+  if (RIDE_TYPES.includes(raw)) return raw;
+  // Older clients sent a vehicle id and ride mode. Keep them working without
+  // allowing the client to preselect a driver in the new broadcast flow.
+  if (String(data?.rideMode || '').trim().toLowerCase() === 'solo') return 'solo';
+  return 'shared';
+}
+
+function rideTypeLabel(rideType) {
+  if (rideType === 'solo') return 'Solo cab';
+  if (rideType === 'shuttle') return 'Shuttle';
+  return 'Shared cab';
+}
+
+function vehicleMatchesRide(vehicle, rideType) {
+  const type = String(vehicle?.type || '').toLowerCase();
+  if (rideType === 'shuttle') return type === 'shuttle';
+  if (rideType === 'solo') return type === 'cab';
+  return type === 'cab' || type === 'campus_mobility';
+}
+
+function vehicleHasRoom(vehicle, rideType) {
+  if (String(vehicle?.status || '') !== 'online' || vehicle?.seatsFull === true) return false;
+  if (!vehicle?.driverId) return false;
+  const capacity = Number(vehicle.capacity || 0);
+  const reserved = Number(vehicle.reservedSeats || 0);
+  const occupied = Number(vehicle.occupiedSeats || 0);
+  if (capacity < 1) return false;
+  if (rideType === 'solo') return reserved === 0 && occupied === 0;
+  return Math.max(reserved, occupied) + 1 <= capacity;
+}
+
+function offerId(rideId, driverId) {
+  return `${rideId}__${driverId}`;
+}
+
+function offerRef(rideId, driverId) {
+  return db.collection('driver_ride_offers').doc(offerId(rideId, driverId));
+}
 
 function validateLocation(value, label) {
   const location = value || {};
@@ -360,120 +455,168 @@ function driverRequestRef(rideId) {
   return db.collection('driver_ride_requests').doc(rideId);
 }
 
+async function driverContact(driverId, vehicle = {}) {
+  const [userSnap, profileSnap] = await Promise.all([
+    db.collection('users').doc(driverId).get(),
+    db.collection('driverProfiles').doc(driverId).get(),
+  ]);
+  const user = userSnap.data() || {};
+  const profile = profileSnap.data() || {};
+  return {
+    driverName: String(user.displayName || profile.displayName || 'RoadBeacon driver'),
+    driverPhone: String(user.phone || profile.phone || ''),
+    vehicleRegistration: String(vehicle.registration || ''),
+    arrivalEtaMinutes: 3,
+  };
+}
+
 exports.requestRide = onCall(async (request) => {
   const auth = requireRole(request, ROLES.RIDER);
-  const vehicleId = String(request.data.vehicleId || '').trim();
-  const rideMode = String(request.data.rideMode || 'shared');
-  const requestedSeats = Number(request.data.requestedSeats || 1);
+  const rideType = normalizeRideType(request.data);
+  const rideMode = rideType === 'solo' ? 'solo' : 'shared';
   const origin = validateLocation(request.data.origin, 'Origin');
   const destination = validateLocation(request.data.destination, 'Destination');
 
-  if (!vehicleId) {
-    throw new HttpsError('invalid-argument', 'vehicleId is required.');
-  }
-  if (!RIDE_MODES.includes(rideMode)) {
-    throw new HttpsError('invalid-argument', 'Invalid ride mode.');
-  }
-  if (!Number.isInteger(requestedSeats) || requestedSeats < 1) {
-    throw new HttpsError('invalid-argument', 'Requested seats must be a positive integer.');
+  // One rider = one seat. Shared rides are one seat by default; cab solo is a
+  // flat price for the whole vehicle. Clients cannot change the seat count.
+  const requestedSeats = 1;
+
+  const passengerSnap = await db.collection('users').doc(auth.uid).get();
+  const passenger = passengerSnap.data() || {};
+  const passengerName = String(passenger.displayName || auth.token.name || auth.token.email || 'Rider');
+  const passengerPhone = String(passenger.phone || '');
+
+  // The rider asks for a ride type only. Every eligible online driver receives
+  // an offer, and the first valid claim wins atomically in acceptRide.
+  const onlineSnap = await db.collection('vehicles').where('status', '==', 'online').get();
+  const candidateIds = onlineSnap.docs
+    .map((doc) => ({ id: doc.id, vehicle: doc.data() }))
+    .filter(({ vehicle }) => vehicleMatchesRide(vehicle, rideType) && vehicleHasRoom(vehicle, rideType))
+    .map(({ id }) => id);
+
+  if (!candidateIds.length) {
+    throw new HttpsError(
+      'failed-precondition',
+      `No ${rideType === 'shuttle' ? 'shuttles' : 'drivers'} are available right now. Please try again shortly.`,
+    );
   }
 
-  const vehicleRef = db.collection('vehicles').doc(vehicleId);
   const rideRef = db.collection('rides').doc();
   const trackingId = rideRef.id;
 
-  let initialStatus = RIDE_STATUS.REQUESTED;
-  let initialReserved = 0;
-
   await db.runTransaction(async (transaction) => {
-    const vehicleSnap = await transaction.get(vehicleRef);
-    if (!vehicleSnap.exists) {
-      throw new HttpsError('not-found', 'Vehicle not found.');
+    const activeRidesSnap = await transaction.get(
+      db.collection('rides').where('passengerId', '==', auth.uid),
+    );
+    const hasActiveRide = activeRidesSnap.docs.some((doc) => (
+      [RIDE_STATUS.REQUESTED, RIDE_STATUS.ACCEPTED, RIDE_STATUS.ONBOARD].includes(doc.get('status'))
+    ));
+    if (hasActiveRide) {
+      throw new HttpsError(
+        'failed-precondition',
+        'You already have an active ride. Complete or cancel it before requesting another.',
+      );
     }
 
-    const vehicle = vehicleSnap.data();
-    const capacity = Number(vehicle.capacity || 0);
-    const reserved = Number(vehicle.reservedSeats || 0);
-    const occupied = Number(vehicle.occupiedSeats || 0);
-    const isShuttle = vehicle.type === 'shuttle';
-
-    if (vehicle.status !== 'online') {
-      throw new HttpsError('failed-precondition', 'Vehicle is not online.');
-    }
-    if (vehicle.seatsFull === true) {
-      throw new HttpsError('failed-precondition', 'Vehicle seats are full.');
-    }
-    if (isShuttle && rideMode === 'solo') {
-      throw new HttpsError('invalid-argument', 'Shuttles are shared per seat only.');
-    }
-    if (rideMode === 'solo') {
-      if (reserved !== 0 || occupied !== 0) {
-        throw new HttpsError('failed-precondition', 'Vehicle is not available for a solo ride.');
+    // Re-read candidates inside the transaction so a driver going offline or
+    // becoming full between the query and the write cannot receive the offer.
+    const candidates = [];
+    for (const vehicleId of candidateIds) {
+      const vehicleSnap = await transaction.get(db.collection('vehicles').doc(vehicleId));
+      if (vehicleSnap.exists && vehicleHasRoom(vehicleSnap.data(), rideType)) {
+        candidates.push({ id: vehicleId, vehicle: vehicleSnap.data() });
       }
-    } else if (Math.max(reserved, occupied) + requestedSeats > capacity) {
-      throw new HttpsError('failed-precondition', 'Not enough seats available.');
+    }
+    if (!candidates.length) {
+      throw new HttpsError('failed-precondition', 'No drivers are available right now.');
     }
 
-    // Shuttles have no accept step: the driver sees the ping immediately.
-    initialStatus = isShuttle ? RIDE_STATUS.ACCEPTED : RIDE_STATUS.REQUESTED;
-    initialReserved = isShuttle ? requestedSeats : 0;
-    const effectiveOnboard = Math.max(reserved + initialReserved, occupied);
+    const acceptedOfferIds = candidates.map(({ id, vehicle }) => offerId(rideRef.id, vehicle.driverId));
+    const label = rideTypeLabel(rideType);
 
     transaction.set(rideRef, {
       rideId: rideRef.id,
       trackingId,
       passengerId: auth.uid,
-      driverId: vehicle.driverId,
-      vehicleId,
-      vehicleType: vehicle.type,
+      passengerName,
+      passengerPhone,
+      driverId: null,
+      vehicleId: null,
+      vehicleType: null,
+      rideType,
       rideMode,
       requestedSeats,
-      reservedSeatCount: initialReserved,
+      reservedSeatCount: 0,
+      seatCounted: false,
+      pickupConfirmed: false,
+      tripStartedAt: null,
+      startedBy: null,
+      rideTypeLabel: label,
       origin,
       destination,
-      status: initialStatus,
+      originName: origin.name,
+      destinationName: destination.name,
+      status: RIDE_STATUS.REQUESTED,
       paymentStatus: 'unpaid',
-      acceptedAt: isShuttle ? now() : null,
+      offerIds: acceptedOfferIds,
+      eligibleVehicleIds: candidates.map(({ id }) => id),
+      offerCount: acceptedOfferIds.length,
+      acceptedAt: null,
       createdAt: now(),
       updatedAt: now(),
     });
 
-    if (initialReserved > 0) {
-      transaction.update(vehicleRef, {
-        reservedSeats: reserved + initialReserved,
+    candidates.forEach(({ id, vehicle }) => {
+      transaction.set(db.collection('driver_ride_offers').doc(offerId(rideRef.id, vehicle.driverId)), {
+        offerId: offerId(rideRef.id, vehicle.driverId),
+        rideId: rideRef.id,
+        driverId: vehicle.driverId,
+        vehicleId: id,
+        vehicleType: vehicle.type,
+        rideType,
+        rideMode,
+        requestedSeats,
+        passengerId: auth.uid,
+        passengerName,
+        passengerPhone,
+        origin,
+        destination,
+        originName: origin.name,
+        destinationName: destination.name,
+        rideTypeLabel: label,
+        minimalRequest: rideType === 'shuttle',
+        status: 'offered',
+        createdAt: now(),
         updatedAt: now(),
       });
-    }
-
-    transaction.set(driverRequestRef(rideRef.id), {
-      rideId: rideRef.id,
-      driverId: vehicle.driverId,
-      passengerId: auth.uid,
-      vehicleId,
-      vehicleType: vehicle.type,
-      rideMode,
-      requestedSeats,
-      reservedSeatCount: initialReserved,
-      origin,
-      destination,
-      status: initialStatus,
-      paymentStatus: 'unpaid',
-      createdAt: now(),
-      updatedAt: now(),
     });
 
     transaction.set(trackingRef(trackingId), {
       trackingId,
       rideId: rideRef.id,
-      vehicleId,
-      vehicleType: vehicle.type,
+      passengerId: auth.uid,
+      vehicleId: null,
+      vehicleType: null,
+      rideType,
       rideMode,
       requestedSeats,
-      capacity,
-      effectiveOnboard,
+      passengerName,
+      driverName: null,
+      vehicleRegistration: null,
+      rideTypeLabel: label,
+      arrivalEtaMinutes: 3,
+      capacity: null,
+      effectiveOnboard: 0,
+      pickupConfirmed: false,
+      minimalRequest: rideType === 'shuttle',
+      tripStartedAt: null,
+      origin,
+      destination,
       originName: origin.name,
       destinationName: destination.name,
-      status: initialStatus,
+      status: RIDE_STATUS.REQUESTED,
+      paymentStatus: 'unpaid',
+      createdAt: now(),
       lastUpdated: now(),
     });
   });
@@ -486,13 +629,19 @@ exports.requestRide = onCall(async (request) => {
   await rtdbRef.ref(`riderPings/${rideRef.id}`).set({
     rideId: rideRef.id,
     passengerId: auth.uid,
-    vehicleId,
+    passengerName,
+    vehicleId: null,
+    vehicleIds: candidateIds,
+    vehicleType: rideType === 'shuttle' ? 'shuttle' : 'cab',
+    rideType,
+    rideMode,
+    minimal: rideType === 'shuttle',
     origin,
     destination,
     createdAt: Date.now(),
   });
 
-  return { rideId: rideRef.id, trackingId, status: initialStatus };
+  return { rideId: rideRef.id, trackingId, status: RIDE_STATUS.REQUESTED, offerCount: candidateIds.length };
 });
 
 exports.acceptRide = onCall(async (request) => {
@@ -502,75 +651,208 @@ exports.acceptRide = onCall(async (request) => {
     throw new HttpsError('invalid-argument', 'rideId is required.');
   }
 
-  const rideRef = db.collection('rides').doc(rideId);
+  // Every online driver receives an offer. The transaction below makes the
+  // first valid claim win; every other offer becomes "taken".
+  const winningOfferRef = offerRef(rideId, auth.uid);
+  const preOfferSnap = await winningOfferRef.get();
+  if (!preOfferSnap.exists) {
+    throw new HttpsError('permission-denied', 'You were not offered this ride.');
+  }
+
+  const vehicleId = String(preOfferSnap.get('vehicleId') || '');
+  const vehicleRef = db.collection('vehicles').doc(vehicleId);
+  const preVehicleSnap = await vehicleRef.get();
+  const contact = preVehicleSnap.exists
+    ? await driverContact(auth.uid, preVehicleSnap.data())
+    : { driverName: 'RoadBeacon driver', driverPhone: '', vehicleRegistration: '', arrivalEtaMinutes: 3 };
+  const rideType = String(preOfferSnap.get('rideType') || 'shared');
+  const label = rideTypeLabel(rideType);
 
   await db.runTransaction(async (transaction) => {
-    const rideSnap = await transaction.get(rideRef);
+    const rideSnap = await transaction.get(db.collection('rides').doc(rideId));
     if (!rideSnap.exists) {
       throw new HttpsError('not-found', 'Ride not found.');
     }
-
     const ride = rideSnap.data();
-    if (ride.driverId !== auth.uid) {
-      throw new HttpsError('permission-denied', 'This ride is not assigned to you.');
+    if (ride.driverId && ride.driverId !== auth.uid) {
+      throw new HttpsError('failed-precondition', 'Another driver accepted this ride.');
     }
     if (ride.status !== RIDE_STATUS.REQUESTED) {
       throw new HttpsError('failed-precondition', 'Ride is no longer pending.');
     }
 
-    const vehicleRef = db.collection('vehicles').doc(ride.vehicleId);
-    const vehicleSnap = await transaction.get(vehicleRef);
-    if (!vehicleSnap.exists) {
-      throw new HttpsError('not-found', 'Vehicle not found.');
+    const offerSnap = await transaction.get(winningOfferRef);
+    if (!offerSnap.exists || offerSnap.get('status') !== 'offered') {
+      throw new HttpsError('failed-precondition', 'This offer is no longer available.');
     }
 
+    const vehicleSnap = await transaction.get(vehicleRef);
+    if (!vehicleSnap.exists || !vehicleHasRoom(vehicleSnap.data(), rideType)) {
+      throw new HttpsError('failed-precondition', 'This vehicle is no longer available.');
+    }
     const vehicle = vehicleSnap.data();
     if (vehicle.driverId !== auth.uid) {
       throw new HttpsError('permission-denied', 'Vehicle is not assigned to you.');
-    }
-    if (vehicle.seatsFull === true) {
-      throw new HttpsError('failed-precondition', 'Vehicle seats are full.');
     }
 
     const capacity = Number(vehicle.capacity || 0);
     const reserved = Number(vehicle.reservedSeats || 0);
     const occupied = Number(vehicle.occupiedSeats || 0);
-    const reserveCount = ride.rideMode === 'solo' ? capacity : Number(ride.requestedSeats || 0);
+    const isShuttle = rideType === 'shuttle';
+    const reserveCount = isShuttle ? 0 : rideType === 'solo' ? capacity : 1;
+    // Claiming a shuttle only assigns the driver. The seat is neither reserved
+    // nor counted until that driver taps "I'm in" at the pickup point.
+    const reservedIncrement = reserveCount;
+    const occupiedIncrement = 0;
 
-    if (ride.rideMode === 'solo') {
-      if (reserved !== 0 || occupied !== 0) {
-        throw new HttpsError('failed-precondition', 'Vehicle is not available for a solo ride.');
-      }
-    } else if (Math.max(reserved, occupied) + reserveCount > capacity) {
-      throw new HttpsError('failed-precondition', 'Not enough seats available.');
-    }
-
-    transaction.update(rideRef, {
+    transaction.update(db.collection('rides').doc(rideId), {
+      driverId: auth.uid,
+      vehicleId,
+      vehicleType: vehicle.type,
       status: RIDE_STATUS.ACCEPTED,
       reservedSeatCount: reserveCount,
+      seatCounted: false,
+      pickupConfirmed: false,
+      pickupConfirmedAt: null,
+      ...contact,
+      rideTypeLabel: label,
       acceptedAt: now(),
       updatedAt: now(),
     });
-    transaction.update(driverRequestRef(rideId), {
-      status: RIDE_STATUS.ACCEPTED,
-      reservedSeatCount: reserveCount,
+
+    transaction.update(winningOfferRef, {
+      status: 'accepted',
+      claimedAt: now(),
       updatedAt: now(),
     });
+    (Array.isArray(ride.offerIds) ? ride.offerIds : [])
+      .filter((id) => id !== offerId(rideId, auth.uid))
+      .forEach((id) => transaction.update(db.collection('driver_ride_offers').doc(id), {
+        status: 'taken',
+        updatedAt: now(),
+      }));
+
+    transaction.set(driverRequestRef(rideId), {
+      ...ride,
+      rideId,
+      driverId: auth.uid,
+      vehicleId,
+      vehicleType: vehicle.type,
+      status: RIDE_STATUS.ACCEPTED,
+      reservedSeatCount: reserveCount,
+      seatCounted: false,
+      pickupConfirmed: false,
+      minimalRequest: isShuttle,
+      ...contact,
+      rideTypeLabel: label,
+      acceptedAt: now(),
+      updatedAt: now(),
+    });
+
     transaction.update(vehicleRef, {
-      reservedSeats: reserved + reserveCount,
+      reservedSeats: reserved + reservedIncrement,
+      occupiedSeats: occupied + occupiedIncrement,
       updatedAt: now(),
     });
     transaction.set(trackingRef(ride.trackingId), {
       status: RIDE_STATUS.ACCEPTED,
+      vehicleId,
+      vehicleType: vehicle.type,
+      driverName: contact.driverName,
+      vehicleRegistration: contact.vehicleRegistration,
+      rideTypeLabel: label,
+      arrivalEtaMinutes: contact.arrivalEtaMinutes,
       reservedSeatCount: reserveCount,
-      effectiveOnboard: Math.max(reserved + reserveCount, occupied),
+      seatCounted: false,
+      pickupConfirmed: false,
+      effectiveOnboard: Math.max(reserved + reservedIncrement, occupied + occupiedIncrement),
       lastUpdated: now(),
     }, { merge: true });
   });
 
   await rtdb().ref(`ridesMeta/${rideId}`).update({ driverId: auth.uid });
+  const rideSnap = await db.collection('rides').doc(rideId).get();
+  const ride = rideSnap.data() || {};
+  await rtdb().ref(`riderPings/${rideId}`).update({
+    vehicleId,
+    driverId: auth.uid,
+    vehicleType: ride.vehicleType || 'cab',
+    updatedAt: Date.now(),
+  });
 
-  return { rideId };
+  return { rideId, vehicleId, status: RIDE_STATUS.ACCEPTED };
+});
+
+exports.rejectRide = onCall(async (request) => {
+  const auth = requireRole(request, ROLES.DRIVER);
+  const rideId = String(request.data.rideId || '').trim();
+  const reason = String(request.data.reason || '').trim() || 'Driver declined the request.';
+  if (!rideId) {
+    throw new HttpsError('invalid-argument', 'rideId is required.');
+  }
+
+  const rideRef = db.collection('rides').doc(rideId);
+  const decliningOfferRef = offerRef(rideId, auth.uid);
+  let cancelled = false;
+
+  // A decline removes this driver's offer. If every offered driver declines,
+  // the rider's request ends so it cannot hang forever.
+  await db.runTransaction(async (transaction) => {
+    const rideSnap = await transaction.get(rideRef);
+    if (!rideSnap.exists) {
+      throw new HttpsError('not-found', 'Ride not found.');
+    }
+    const ride = rideSnap.data();
+    if (ride.status !== RIDE_STATUS.REQUESTED) {
+      throw new HttpsError('failed-precondition', 'Ride is no longer pending.');
+    }
+
+    const offerSnap = await transaction.get(decliningOfferRef);
+    if (!offerSnap.exists || offerSnap.get('status') !== 'offered') {
+      throw new HttpsError('failed-precondition', 'This offer is no longer available.');
+    }
+
+    const offerSnaps = await Promise.all((Array.isArray(ride.offerIds) ? ride.offerIds : [])
+      .map((id) => transaction.get(db.collection('driver_ride_offers').doc(id))));
+    const anotherDriverStillOffered = offerSnaps.some((snap) => (
+      snap.exists
+      && snap.id !== decliningOfferRef.id
+      && snap.get('status') === 'offered'
+    ));
+
+    transaction.update(decliningOfferRef, {
+      status: 'declined',
+      declinedAt: now(),
+      updatedAt: now(),
+    });
+
+    if (!anotherDriverStillOffered) {
+      cancelled = true;
+      transaction.update(rideRef, {
+        status: RIDE_STATUS.CANCELLED,
+        cancelledBy: auth.uid,
+        cancellationSide: 'driver',
+        cancelReason: reason,
+        rejectedAt: now(),
+        cancelledAt: now(),
+        updatedAt: now(),
+      });
+      transaction.set(trackingRef(ride.trackingId), {
+        status: RIDE_STATUS.CANCELLED,
+        cancellationSide: 'driver',
+        cancelReason: reason,
+        lastUpdated: now(),
+      }, { merge: true });
+    }
+  });
+
+  if (cancelled) {
+    await rtdb().ref(`riderPings/${rideId}`).remove();
+    await rtdb().ref(`ridesMeta/${rideId}`).remove();
+  }
+  await writeAudit('driver_rejected_ride', auth.uid, { rideId, reason, cancelled });
+
+  return { rideId, cancelled };
 });
 
 exports.cancelRide = onCall(async (request) => {
@@ -594,33 +876,47 @@ exports.cancelRide = onCall(async (request) => {
       throw new HttpsError('permission-denied', 'You are not part of this ride.');
     }
     if (![RIDE_STATUS.REQUESTED, RIDE_STATUS.ACCEPTED].includes(ride.status)) {
-      throw new HttpsError('failed-precondition', 'Ride can no longer be cancelled.');
+      throw new HttpsError('failed-precondition', 'Trip already started. Cancellation is no longer available.');
     }
 
     const releaseCount = Number(ride.reservedSeatCount || 0);
-    if (ride.status === RIDE_STATUS.ACCEPTED && releaseCount > 0) {
+    const countedCount = ride.seatCounted === true ? Number(ride.requestedSeats || 1) : 0;
+    if (releaseCount > 0 || countedCount > 0) {
       const vehicleRef = db.collection('vehicles').doc(ride.vehicleId);
       const vehicleSnap = await transaction.get(vehicleRef);
-      const vehicle = vehicleSnap.data();
-      transaction.update(vehicleRef, {
-        reservedSeats: Math.max(0, Number(vehicle.reservedSeats || 0) - releaseCount),
-        updatedAt: now(),
-      });
+      if (vehicleSnap.exists) {
+        const vehicle = vehicleSnap.data();
+        transaction.update(vehicleRef, {
+          reservedSeats: Math.max(0, Number(vehicle.reservedSeats || 0) - releaseCount),
+          occupiedSeats: Math.max(0, Number(vehicle.occupiedSeats || 0) - countedCount),
+          updatedAt: now(),
+        });
+      }
     }
 
+    const cancellationSide = ride.passengerId === auth.uid ? 'rider' : 'driver';
     transaction.update(rideRef, {
       status: RIDE_STATUS.CANCELLED,
       cancelledBy: auth.uid,
+      cancellationSide,
       cancelReason: reason,
       cancelledAt: now(),
       updatedAt: now(),
     });
-    transaction.update(driverRequestRef(rideId), {
+    transaction.set(driverRequestRef(rideId), {
       status: RIDE_STATUS.CANCELLED,
+      cancellationSide,
       updatedAt: now(),
+    }, { merge: true });
+    (Array.isArray(ride.offerIds) ? ride.offerIds : []).forEach((id) => {
+      transaction.set(db.collection('driver_ride_offers').doc(id), {
+        status: 'cancelled',
+        updatedAt: now(),
+      }, { merge: true });
     });
     transaction.set(trackingRef(ride.trackingId), {
       status: RIDE_STATUS.CANCELLED,
+      cancellationSide,
       lastUpdated: now(),
     }, { merge: true });
   });
@@ -631,7 +927,10 @@ exports.cancelRide = onCall(async (request) => {
   return { rideId };
 });
 
-async function boardRide(driverUid, rideId) {
+// Trip start is intentionally separate from payment. Either side can start it
+// before departure; payment is confirmed on arrival. Shuttle seats are counted
+// by the driver's "I'm in" action at the pickup point, not at request time.
+async function startTrip(actorUid, rideId, startedBy) {
   const rideRef = db.collection('rides').doc(rideId);
 
   await db.runTransaction(async (transaction) => {
@@ -641,38 +940,57 @@ async function boardRide(driverUid, rideId) {
     }
 
     const ride = rideSnap.data();
-    if (ride.driverId !== driverUid) {
-      throw new HttpsError('permission-denied', 'This ride is not assigned to you.');
+    if (ride.passengerId !== actorUid && ride.driverId !== actorUid) {
+      throw new HttpsError('permission-denied', 'You are not part of this ride.');
     }
     if (ride.status !== RIDE_STATUS.ACCEPTED) {
-      throw new HttpsError('failed-precondition', 'Ride is not accepted.');
-    }
-    if (!['paid', 'cash'].includes(ride.paymentStatus)) {
-      throw new HttpsError('failed-precondition', 'Payment must be confirmed before boarding.');
+      throw new HttpsError('failed-precondition', 'Ride is not ready to start.');
     }
 
-    const count = Number(ride.reservedSeatCount || ride.requestedSeats || 0);
+    const isShuttle = String(ride.vehicleType || '').toLowerCase() === 'shuttle';
+    if (isShuttle && ride.pickupConfirmed !== true) {
+      throw new HttpsError('failed-precondition', 'Driver must confirm pickup before starting a shuttle trip.');
+    }
+
     const vehicleRef = db.collection('vehicles').doc(ride.vehicleId);
     const vehicleSnap = await transaction.get(vehicleRef);
+    if (!vehicleSnap.exists) {
+      throw new HttpsError('not-found', 'Vehicle not found.');
+    }
     const vehicle = vehicleSnap.data();
+    const count = Number(ride.reservedSeatCount || ride.requestedSeats || 0);
+    let reserved = Number(vehicle.reservedSeats || 0);
+    let occupied = Number(vehicle.occupiedSeats || 0);
+    if (ride.seatCounted !== true && !isShuttle) {
+      reserved = Math.max(0, reserved - count);
+      occupied += count;
+    }
 
     transaction.update(vehicleRef, {
-      reservedSeats: Math.max(0, Number(vehicle.reservedSeats || 0) - count),
-      occupiedSeats: Number(vehicle.occupiedSeats || 0) + count,
+      reservedSeats: reserved,
+      occupiedSeats: occupied,
       updatedAt: now(),
     });
     transaction.update(rideRef, {
       status: RIDE_STATUS.ONBOARD,
+      seatCounted: true,
+      tripStartedAt: now(),
+      startedBy,
       boardedAt: now(),
       updatedAt: now(),
     });
     transaction.update(driverRequestRef(rideId), {
       status: RIDE_STATUS.ONBOARD,
+      tripStartedAt: now(),
+      startedBy,
       updatedAt: now(),
     });
     transaction.set(trackingRef(ride.trackingId), {
       status: RIDE_STATUS.ONBOARD,
-      effectiveOnboard: Number(vehicle.occupiedSeats || 0) + count,
+      seatCounted: true,
+      tripStartedAt: now(),
+      startedBy,
+      effectiveOnboard: occupied,
       lastUpdated: now(),
     }, { merge: true });
   });
@@ -680,13 +998,140 @@ async function boardRide(driverUid, rideId) {
   return { rideId };
 }
 
+exports.startRide = onCall(async (request) => {
+  const auth = requireAuth(request);
+  const rideId = String(request.data.rideId || '').trim();
+  if (!rideId) {
+    throw new HttpsError('invalid-argument', 'rideId is required.');
+  }
+  const snap = await db.collection('rides').doc(rideId).get();
+  const startedBy = snap.exists && snap.data().passengerId === auth.uid ? 'rider' : 'driver';
+  return startTrip(auth.uid, rideId, startedBy);
+});
+
 exports.boardRider = onCall(async (request) => {
   const auth = requireRole(request, ROLES.DRIVER);
   const rideId = String(request.data.rideId || '').trim();
   if (!rideId) {
     throw new HttpsError('invalid-argument', 'rideId is required.');
   }
-  return boardRide(auth.uid, rideId);
+  return startTrip(auth.uid, rideId, 'driver');
+});
+
+exports.confirmShuttlePickup = onCall(async (request) => {
+  const auth = requireRole(request, ROLES.DRIVER);
+  const rideId = String(request.data.rideId || '').trim();
+  if (!rideId) {
+    throw new HttpsError('invalid-argument', 'rideId is required.');
+  }
+
+  const rideRef = db.collection('rides').doc(rideId);
+
+  await db.runTransaction(async (transaction) => {
+    const rideSnap = await transaction.get(rideRef);
+    if (!rideSnap.exists) {
+      throw new HttpsError('not-found', 'Ride not found.');
+    }
+    const ride = rideSnap.data();
+    if (ride.driverId !== auth.uid) {
+      throw new HttpsError('permission-denied', 'This ride is not assigned to you.');
+    }
+    if (String(ride.vehicleType || '').toLowerCase() !== 'shuttle') {
+      throw new HttpsError('failed-precondition', 'Only shuttle pickups use this action.');
+    }
+    if (![RIDE_STATUS.REQUESTED, RIDE_STATUS.ACCEPTED].includes(ride.status)) {
+      throw new HttpsError('failed-precondition', 'This shuttle request is no longer waiting for pickup.');
+    }
+    if (ride.pickupConfirmed === true || ride.seatCounted === true) {
+      return;
+    }
+
+    const vehicleRef = db.collection('vehicles').doc(ride.vehicleId);
+    const vehicleSnap = await transaction.get(vehicleRef);
+    if (!vehicleSnap.exists) {
+      throw new HttpsError('not-found', 'Vehicle not found.');
+    }
+    const vehicle = vehicleSnap.data();
+    const count = Number(ride.requestedSeats || 1);
+    const occupied = Number(vehicle.occupiedSeats || 0);
+    if (occupied + count > Number(vehicle.capacity || 0)) {
+      throw new HttpsError('failed-precondition', 'No seats left on this shuttle.');
+    }
+
+    transaction.update(vehicleRef, {
+      reservedSeats: Math.max(0, Number(vehicle.reservedSeats || 0) - count),
+      occupiedSeats: occupied + count,
+      updatedAt: now(),
+    });
+    transaction.update(rideRef, {
+      pickupConfirmed: true,
+      pickupConfirmedAt: now(),
+      seatCounted: true,
+      reservedSeatCount: count,
+      updatedAt: now(),
+    });
+    transaction.update(driverRequestRef(rideId), {
+      pickupConfirmed: true,
+      seatCounted: true,
+      updatedAt: now(),
+    });
+    transaction.set(trackingRef(ride.trackingId), {
+      pickupConfirmed: true,
+      seatCounted: true,
+      effectiveOnboard: occupied + count,
+      lastUpdated: now(),
+    }, { merge: true });
+  });
+
+  return { rideId };
+});
+
+exports.updateRidePickup = onCall(async (request) => {
+  const auth = requireRole(request, ROLES.RIDER);
+  const rideId = String(request.data.rideId || '').trim();
+  const origin = validateLocation(request.data.origin, 'Pickup');
+  if (!rideId) {
+    throw new HttpsError('invalid-argument', 'rideId is required.');
+  }
+
+  const rideRef = db.collection('rides').doc(rideId);
+  const rideSnap = await rideRef.get();
+  if (!rideSnap.exists || rideSnap.data().passengerId !== auth.uid) {
+    throw new HttpsError('permission-denied', 'This ride is not yours.');
+  }
+  const ride = rideSnap.data();
+  if (![RIDE_STATUS.REQUESTED, RIDE_STATUS.ACCEPTED].includes(ride.status)) {
+    throw new HttpsError('failed-precondition', 'Pickup can only be changed before the trip starts.');
+  }
+
+  await rideRef.update({
+    origin,
+    originName: origin.name,
+    updatedAt: now(),
+  });
+  await driverRequestRef(rideId).set({
+    origin,
+    originName: origin.name,
+    updatedAt: now(),
+  }, { merge: true });
+  await Promise.all((Array.isArray(ride.offerIds) ? ride.offerIds : []).map((id) => (
+    db.collection('driver_ride_offers').doc(id).set({
+      origin,
+      originName: origin.name,
+      updatedAt: now(),
+    }, { merge: true })
+  )));
+  await trackingRef(ride.trackingId).update({
+    origin,
+    originName: origin.name,
+    lastUpdated: now(),
+  });
+  await rtdb().ref(`riderPings/${rideId}`).update({
+    origin,
+    updatedAt: Date.now(),
+  });
+
+  return { rideId, origin };
 });
 
 exports.completeRide = onCall(async (request) => {
@@ -708,8 +1153,11 @@ exports.completeRide = onCall(async (request) => {
     if (ride.passengerId !== auth.uid && ride.driverId !== auth.uid) {
       throw new HttpsError('permission-denied', 'You are not part of this ride.');
     }
-    if (![RIDE_STATUS.ACCEPTED, RIDE_STATUS.ONBOARD].includes(ride.status)) {
-      throw new HttpsError('failed-precondition', 'Ride cannot be completed.');
+    if (ride.status !== RIDE_STATUS.ONBOARD) {
+      throw new HttpsError('failed-precondition', 'Start the trip before completing it.');
+    }
+    if (!['paid', 'cash'].includes(ride.paymentStatus)) {
+      throw new HttpsError('failed-precondition', 'Confirm payment before completing the ride.');
     }
 
     const count = Number(ride.reservedSeatCount || ride.requestedSeats || 0);
@@ -746,6 +1194,7 @@ exports.completeRide = onCall(async (request) => {
     transaction.set(trackingRef(ride.trackingId), {
       status: RIDE_STATUS.COMPLETED,
       effectiveOnboard,
+      paymentStatus: ride.paymentStatus,
       lastUpdated: now(),
     }, { merge: true });
   });
@@ -803,7 +1252,8 @@ exports.setOnboardCount = onCall(async (request) => {
 // shared with OrderBeacon.
 // ---------------------------------------------------------------------------
 
-const PLATFORM_FEE_PESEWAS = 800;
+// RoadBeacon charges GHS 0.80 (80 pesewas) per paying passenger/seat.
+const PLATFORM_FEE_PESEWAS = 80;
 const PROCESSING_RATE = 0.0195;
 const QUOTE_TTL_MS = 10 * 60 * 1000;
 const TOKEN_TTL_MS = 10 * 60 * 1000;
@@ -827,10 +1277,11 @@ async function writeAudit(action, actorUid, details) {
 }
 
 function quoteRuleIdForRide(ride) {
-  if (ride.vehicleType === 'cab') {
-    return ride.rideMode === 'solo' ? 'cab_solo' : 'cab_shared';
-  }
-  return ride.vehicleType;
+  if (ride.rideType === 'shuttle' || ride.vehicleType === 'shuttle') return 'shuttle';
+  if (ride.rideType === 'solo' || ride.rideMode === 'solo') return 'cab_solo';
+  if (ride.rideType === 'shared') return 'cab_shared';
+  if (ride.vehicleType === 'cab') return 'cab_shared';
+  return ride.vehicleType || 'cab_shared';
 }
 
 exports.getRideQuote = onCall(async (request) => {
@@ -850,7 +1301,7 @@ exports.getRideQuote = onCall(async (request) => {
   if (ride.passengerId !== auth.uid) {
     throw new HttpsError('permission-denied', 'This ride is not yours.');
   }
-  if (![RIDE_STATUS.REQUESTED, RIDE_STATUS.ACCEPTED].includes(ride.status)) {
+  if (![RIDE_STATUS.REQUESTED, RIDE_STATUS.ACCEPTED, RIDE_STATUS.ONBOARD].includes(ride.status)) {
     throw new HttpsError('failed-precondition', 'This ride can no longer be quoted.');
   }
   if (['paid', 'initiating', 'cash'].includes(ride.paymentStatus)) {
@@ -863,10 +1314,14 @@ exports.getRideQuote = onCall(async (request) => {
     throw new HttpsError('failed-precondition', 'No active fare rule for this ride.');
   }
   const rule = ruleSnap.data();
+  const seats = Math.max(1, Number(ride.requestedSeats || 1));
+  const isFlat = rule.fareModel === 'flat';
+  const baseFarePesewas = Number(rule.amountPesewas) * (isFlat ? 1 : seats);
+  const platformFeePesewas = PLATFORM_FEE_PESEWAS * (isFlat ? 1 : seats);
 
   const breakdown = computeFareBreakdown(
-    rule.amountPesewas,
-    PLATFORM_FEE_PESEWAS,
+    baseFarePesewas,
+    platformFeePesewas,
     PROCESSING_RATE,
   );
   const expiresAt = Date.now() + QUOTE_TTL_MS;
@@ -878,13 +1333,15 @@ exports.getRideQuote = onCall(async (request) => {
     passengerId: auth.uid,
     fareRuleId: ruleId,
     fareRuleVersion: Number(rule.version || 0),
+    fareModel: rule.fareModel,
+    requestedSeats: seats,
     ...breakdown,
     status: 'active',
     createdAt: now(),
     expiresAt: new Date(expiresAt).toISOString(),
   });
 
-  return { quoteId: quoteRef.id, expiresAt, ...breakdown };
+  return { quoteId: quoteRef.id, expiresAt, requestedSeats: seats, ...breakdown };
 });
 
 exports.createDriverSubaccount = onCall(PAYSTACK_SECRET_OPTION, async (request) => {
@@ -1008,7 +1465,7 @@ exports.initiatePayment = onCall(PAYSTACK_SECRET_OPTION, async (request) => {
     throw new HttpsError('not-found', 'Ride not found.');
   }
   const ride = rideSnap.data();
-  if (ride.status !== RIDE_STATUS.ACCEPTED && ride.status !== RIDE_STATUS.REQUESTED) {
+  if (![RIDE_STATUS.REQUESTED, RIDE_STATUS.ACCEPTED, RIDE_STATUS.ONBOARD].includes(ride.status)) {
     throw new HttpsError('failed-precondition', 'Ride can no longer be paid for.');
   }
 
@@ -1210,8 +1667,8 @@ exports.createBoardingToken = onCall(async (request) => {
   if (!['paid', 'cash'].includes(ride.paymentStatus)) {
     throw new HttpsError('failed-precondition', 'Pay or arrange cash boarding first.');
   }
-  if (ride.status !== RIDE_STATUS.ACCEPTED) {
-    throw new HttpsError('failed-precondition', 'Ride is not ready for boarding.');
+  if (![RIDE_STATUS.ACCEPTED, RIDE_STATUS.ONBOARD].includes(ride.status)) {
+    throw new HttpsError('failed-precondition', 'Ride is not active for boarding.');
   }
 
   const token = crypto.randomBytes(16).toString('hex');
@@ -1255,7 +1712,7 @@ exports.recordScan = onCall(async (request) => {
   }
 
   await tokenRef.update({ used: true, usedBy: auth.uid, usedAt: now() });
-  return boardRide(auth.uid, tokenData.rideId);
+  return startTrip(auth.uid, tokenData.rideId, 'driver');
 });
 
 exports.confirmBoarding = onCall(async (request) => {
@@ -1273,8 +1730,11 @@ exports.confirmBoarding = onCall(async (request) => {
   if (!['paid', 'cash'].includes(ride.paymentStatus)) {
     throw new HttpsError('failed-precondition', 'Payment has not been confirmed.');
   }
+  if (ride.status === RIDE_STATUS.ONBOARD) {
+    return { rideId, status: RIDE_STATUS.ONBOARD };
+  }
 
-  return boardRide(ride.driverId, rideId);
+  return startTrip(auth.uid, rideId, 'rider');
 });
 
 exports.markCashBoarding = onCall(async (request) => {
@@ -1290,8 +1750,8 @@ exports.markCashBoarding = onCall(async (request) => {
     throw new HttpsError('permission-denied', 'This ride is not assigned to you.');
   }
   const ride = rideSnap.data();
-  if (ride.status !== RIDE_STATUS.ACCEPTED) {
-    throw new HttpsError('failed-precondition', 'Ride is not accepted.');
+  if (![RIDE_STATUS.ACCEPTED, RIDE_STATUS.ONBOARD].includes(ride.status)) {
+    throw new HttpsError('failed-precondition', 'Ride is not active.');
   }
   if (ride.paymentStatus === 'paid') {
     throw new HttpsError('failed-precondition', 'This ride was paid online.');
@@ -1307,9 +1767,13 @@ exports.markCashBoarding = onCall(async (request) => {
     paymentStatus: 'cash',
     updatedAt: now(),
   });
-  await writeAudit('cash_boarding', auth.uid, { rideId });
+  await trackingRef(ride.trackingId).update({
+    paymentStatus: 'cash',
+    lastUpdated: now(),
+  });
+  await writeAudit('cash_payment', auth.uid, { rideId });
 
-  return boardRide(auth.uid, rideId);
+  return { rideId, paymentStatus: 'cash' };
 });
 
 exports.requestRefund = onCall(async (request) => {

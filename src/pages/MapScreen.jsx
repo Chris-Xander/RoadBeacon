@@ -1,57 +1,17 @@
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useEffect, useMemo, useState } from 'react'
 import { Link } from 'react-router-dom'
-import {
-  GeolocateControl,
-  Map as MapLibreMap,
-  Marker,
-  NavigationControl,
-  Popup,
-} from 'maplibre-gl'
-import 'maplibre-gl/dist/maplibre-gl.css'
+import { ArrowLeft, MapPin, Search, Send, X } from 'lucide-react'
 import { useAuth } from '../context/AppContext'
 import { subscribeLiveLocations, subscribeRiderPings } from '../services/locationService'
 import { searchPlaces, subscribePlaces, suggestPlace } from '../services/placeService'
 import { subscribeActiveShuttleRuns } from '../services/routeService'
-
-const MAP_STYLE = {
-  version: 8,
-  sources: {
-    osm: {
-      type: 'raster',
-      tiles: ['https://tile.openstreetmap.org/{z}/{x}/{y}.png'],
-      tileSize: 256,
-      attribution: '© OpenStreetMap contributors',
-    },
-  },
-  layers: [{ id: 'osm', type: 'raster', source: 'osm' }],
-}
-
-function makeMarker(background, glyph, size = 30) {
-  const element = document.createElement('div')
-  element.style.cssText = [
-    'display:flex',
-    'align-items:center',
-    'justify-content:center',
-    'border-radius:9999px',
-    'color:white',
-    'font-size:14px',
-    'font-weight:700',
-    'box-shadow:0 2px 8px rgba(15,23,42,.35)',
-    'border:2px solid white',
-    `width:${size}px`,
-    `height:${size}px`,
-    `background:${background}`,
-  ].join(';')
-  element.textContent = glyph
-  return element
-}
+import { subscribeOnlineVehicles } from '../services/rideService'
+import MapCanvas from '../components/ui/MapCanvas'
+import { AdminLink, Notice, Pill, TopBar, friendlyMessage } from '../components/ui/primitives'
 
 export default function MapScreen() {
-  const containerRef = useRef(null)
-  const mapRef = useRef(null)
-  const markersRef = useRef([])
-  const [mapReady, setMapReady] = useState(false)
-  const [vehicles, setVehicles] = useState([])
+  const [liveVehicles, setLiveVehicles] = useState([])
+  const [onlineVehicles, setOnlineVehicles] = useState([])
   const [pings, setPings] = useState([])
   const [runs, setRuns] = useState([])
   const [places, setPlaces] = useState([])
@@ -59,38 +19,15 @@ export default function MapScreen() {
   const [selectedPoint, setSelectedPoint] = useState(null)
   const [placeName, setPlaceName] = useState('')
   const [message, setMessage] = useState('')
+  const [error, setError] = useState('')
+  const [busy, setBusy] = useState(false)
+  const [selectedVehicle, setSelectedVehicle] = useState(null)
   const { user, logout } = useAuth()
 
   useEffect(() => {
-    if (!containerRef.current) return undefined
-
-    const map = new MapLibreMap({
-      container: containerRef.current,
-      style: MAP_STYLE,
-      center: [-0.1874, 5.6501],
-      zoom: 14,
-    })
-    map.addControl(new NavigationControl({ showCompass: false }), 'top-right')
-    map.addControl(new GeolocateControl({ trackUserLocation: true }), 'top-right')
-    map.on('click', (event) => {
-      setSelectedPoint({ latitude: event.lngLat.lat, longitude: event.lngLat.lng })
-      setMessage('')
-    })
-    mapRef.current = map
-    map.on('load', () => setMapReady(true))
-
-    return () => {
-      markersRef.current.forEach((marker) => marker.remove())
-      markersRef.current = []
-      map.remove()
-      mapRef.current = null
-      setMapReady(false)
-    }
-  }, [])
-
-  useEffect(() => {
     const unsubscribers = [
-      subscribeLiveLocations(setVehicles),
+      subscribeLiveLocations(setLiveVehicles),
+      subscribeOnlineVehicles(setOnlineVehicles),
       subscribeRiderPings(setPings),
       subscribeActiveShuttleRuns(setRuns),
       subscribePlaces(setPlaces),
@@ -98,71 +35,15 @@ export default function MapScreen() {
     return () => unsubscribers.forEach((unsubscribe) => unsubscribe())
   }, [])
 
-  const myPings = useMemo(
-    () => pings.filter((ping) => ping.passengerId === user?.uid),
-    [pings, user?.uid],
-  )
-  const visiblePlaces = useMemo(() => searchPlaces(places, search), [places, search])
-
-  useEffect(() => {
-    const map = mapRef.current
-    if (!mapReady || !map) return
-
-    markersRef.current.forEach((marker) => marker.remove())
-    const markers = []
-
-    visiblePlaces.forEach((place) => {
-      const location = place.location || {}
-      if (location.latitude == null || location.longitude == null) return
-      const marker = new Marker({ element: makeMarker('#64748b', '·', 14) })
-        .setLngLat([location.longitude, location.latitude])
-        .setPopup(new Popup({ content: `${place.name}${place.verified ? '' : ' (unverified)'}` }))
-        .addTo(map)
-      markers.push(marker)
-    })
-
-    vehicles.forEach((vehicle) => {
-      const color = vehicle.vehicleType === 'shuttle' ? '#0f766e' : '#2563eb'
-      const marker = new Marker({ element: makeMarker(color, vehicle.vehicleType === 'shuttle' ? 'S' : 'C') })
-        .setLngLat([vehicle.longitude, vehicle.latitude])
-        .setPopup(new Popup({ content: `Vehicle · ${vehicle.vehicleType || 'cab'}` }))
-        .addTo(map)
-      markers.push(marker)
-    })
-
-    myPings.forEach((ping) => {
-      const origin = ping.origin || {}
-      if (origin.latitude == null || origin.longitude == null) return
-      const marker = new Marker({ element: makeMarker('#d97706', 'You') })
-        .setLngLat([origin.longitude, origin.latitude])
-        .addTo(map)
-      markers.push(marker)
-    })
-
-    runs.forEach((run) => {
-      const destination = run.destinationMarker || {}
-      if (destination.latitude == null || destination.longitude == null) return
-      const marker = new Marker({ element: makeMarker('#7c3aed', '🚌', 34) })
-        .setLngLat([destination.longitude, destination.latitude])
-        .setPopup(new Popup({ content: `Bus destination · ${destination.name || ''}` }))
-        .addTo(map)
-      markers.push(marker)
-    })
-
-    if (selectedPoint) {
-      const marker = new Marker({ element: makeMarker('#dc2626', '+') })
-        .setLngLat([selectedPoint.longitude, selectedPoint.latitude])
-        .addTo(map)
-      markers.push(marker)
-    }
-
-    markersRef.current = markers
-  }, [mapReady, visiblePlaces, vehicles, myPings, runs, selectedPoint])
+  const myPings = useMemo(() => pings.filter((ping) => !user?.uid || ping.passengerId === user.uid), [pings, user?.uid])
+  const visiblePlaces = useMemo(() => searchPlaces(places, search).slice(0, 8), [places, search])
 
   async function handleSuggestPlace(event) {
     event.preventDefault()
     if (!selectedPoint || !placeName.trim()) return
+    setError('')
     setMessage('')
+    setBusy(true)
     try {
       await suggestPlace({
         name: placeName.trim(),
@@ -172,51 +53,117 @@ export default function MapScreen() {
       setPlaceName('')
       setSelectedPoint(null)
       setMessage('Place suggested for admin review.')
-    } catch (error) {
-      setMessage(error.message || 'Could not suggest place.')
+    } catch (err) {
+      setError(friendlyMessage(err, 'Could not suggest place.'))
+    } finally {
+      setBusy(false)
     }
   }
 
   return (
-    <main className="relative h-screen w-screen">
-      <div ref={containerRef} className="h-full w-full" />
-
-      <div className="absolute left-4 top-4 z-10 w-72 space-y-2 rounded-xl bg-white/95 p-4 shadow">
-        <div className="flex items-center justify-between">
-          <Link to={user?.role === 'driver' ? '/driver' : '/rider'} className="text-sm font-semibold text-beacon-700">
-            ← Back
-          </Link>
-          <button onClick={logout} className="text-xs font-semibold text-slate-500 hover:text-slate-900">Sign out</button>
-        </div>
-        <input
-          value={search}
-          onChange={(event) => setSearch(event.target.value)}
-          placeholder="Search UG places…"
-          className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
+    <main className="h-[100dvh] min-h-screen w-full overflow-hidden bg-canvas">
+      <MapCanvas
+        liveVehicles={liveVehicles}
+        onlineVehicles={onlineVehicles}
+        pings={myPings}
+        runs={runs}
+        places={visiblePlaces}
+        showPlaces
+        selectedPoint={selectedPoint}
+        onMapClick={(point) => {
+          setSelectedPoint(point)
+          setMessage('')
+        }}
+        onVehicleClick={setSelectedVehicle}
+      >
+        <TopBar
+          title="Campus map"
+          subtitle="Tap the map to suggest a place"
+          user={user}
+          onLogout={logout}
+          right={<AdminLink user={user} />}
         />
-        <p className="text-xs text-slate-500">{visiblePlaces.length} places · {vehicles.length} live vehicles</p>
-      </div>
 
-      {selectedPoint && (
-        <form onSubmit={handleSuggestPlace} className="absolute bottom-6 left-1/2 z-10 w-[min(90vw,380px)] -translate-x-1/2 space-y-2 rounded-xl bg-white p-4 shadow-lg">
-          <p className="text-xs text-slate-500">
-            {selectedPoint.latitude.toFixed(5)}, {selectedPoint.longitude.toFixed(5)}
-          </p>
-          <input
-            value={placeName}
-            onChange={(event) => setPlaceName(event.target.value)}
-            placeholder="Name this place"
-            className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
-          />
-          <button type="submit" disabled={!placeName.trim()} className="w-full rounded-lg bg-beacon-700 py-2 text-sm font-semibold text-white disabled:opacity-60">
-            Suggest place
-          </button>
-        </form>
-      )}
+        <div className="absolute left-3 top-[5.2rem] z-20 w-[min(88vw,320px)] sm:left-5">
+          <div className="rb-card p-3">
+            <div className="flex items-center justify-between gap-2">
+              <Link
+                to={user?.role === 'driver' || user?.role === 'operator' ? '/driver' : '/plan'}
+                className="inline-flex min-h-[40px] items-center gap-1.5 rounded-lg px-2 text-xs font-extrabold text-amber-700 hover:bg-amber-50"
+              >
+                <ArrowLeft size={15} /> Back
+              </Link>
+              <Pill tone="amber">{liveVehicles.length} live vehicles</Pill>
+            </div>
+            <div className="relative mt-2">
+              <Search size={16} className="absolute left-3 top-1/2 -translate-y-1/2 text-slate-400" />
+              <input
+                value={search}
+                onChange={(event) => setSearch(event.target.value)}
+                placeholder="Search UG places…"
+                className="rb-input min-h-[46px] pl-9 text-sm"
+              />
+            </div>
+            <p className="mt-2 text-[10px] font-bold uppercase tracking-wider text-slate-400">
+              {visiblePlaces.length} places · tap a dot for its name
+            </p>
+            <div className="rb-hide-scrollbar mt-1 max-h-32 space-y-1 overflow-y-auto">
+              {visiblePlaces.map((place) => (
+                <button
+                  key={place.id}
+                  type="button"
+                  onClick={() => setSearch(place.name)}
+                  className="flex min-h-[38px] w-full items-center gap-2 rounded-lg px-2 text-left text-xs font-semibold text-slate-700 hover:bg-amber-50"
+                >
+                  <MapPin size={14} className="shrink-0 text-amber-600" />
+                  <span className="truncate">{place.name}</span>
+                </button>
+              ))}
+            </div>
+          </div>
 
-      {message && (
-        <p className="absolute bottom-6 right-4 z-10 rounded-lg bg-white px-4 py-2 text-sm text-slate-700 shadow">{message}</p>
-      )}
+          {selectedVehicle && (
+            <div className="rb-card mt-2 flex items-center justify-between gap-2 p-3">
+              <div>
+                <p className="text-xs font-extrabold text-slate-900">
+                  {String(selectedVehicle.vehicleType || selectedVehicle.type || 'cab').replace(/_/g, ' ')} · {selectedVehicle.registration || selectedVehicle.id}
+                </p>
+                <p className="text-[10px] font-semibold text-slate-500">Live location shared</p>
+              </div>
+              <button type="button" onClick={() => setSelectedVehicle(null)} className="flex h-9 w-9 items-center justify-center rounded-lg bg-slate-100 text-slate-500">
+                <X size={15} />
+              </button>
+            </div>
+          )}
+        </div>
+
+        {selectedPoint && (
+          <form onSubmit={handleSuggestPlace} className="absolute bottom-[max(1rem,var(--rb-safe-bottom))] left-1/2 z-20 w-[min(92vw,380px)] -translate-x-1/2 space-y-2 rb-card p-3 !bg-white">
+            <p className="text-[11px] font-bold text-slate-500">
+              {selectedPoint.latitude.toFixed(5)}, {selectedPoint.longitude.toFixed(5)}
+            </p>
+            <input
+              value={placeName}
+              onChange={(event) => setPlaceName(event.target.value)}
+              placeholder="Name this place"
+              className="rb-input min-h-[46px]"
+            />
+            <button
+              type="submit"
+              disabled={busy || !placeName.trim()}
+              className="rb-primary w-full !min-h-[46px] !text-sm"
+            >
+              <Send size={15} /> Suggest place
+            </button>
+          </form>
+        )}
+
+        {(message || error) && !selectedPoint && (
+          <div className="absolute bottom-[max(1rem,var(--rb-safe-bottom))] right-3 z-20 w-[min(80vw,300px)] sm:right-5">
+            <Notice kind={error ? 'error' : 'success'}>{error || message}</Notice>
+          </div>
+        )}
+      </MapCanvas>
     </main>
   )
 }

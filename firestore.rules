@@ -14,10 +14,6 @@ service cloud.firestore {
       return signedIn() && request.auth.token.platformAdmin == true;
     }
 
-    function hasRole(role) {
-      return signedIn() && request.auth.token.role == role;
-    }
-
     match /users/{uid} {
       allow read: if isSelf(uid) || isPlatformAdmin();
       allow write: if false;
@@ -74,6 +70,11 @@ service cloud.firestore {
     }
 
     match /driver_ride_requests/{rideId} {
+      allow read: if signedIn() && resource.data.driverId == request.auth.uid;
+      allow write: if false;
+    }
+
+    match /driver_ride_offers/{offerId} {
       allow read: if signedIn() && resource.data.driverId == request.auth.uid;
       allow write: if false;
     }
